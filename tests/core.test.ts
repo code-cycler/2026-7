@@ -4,7 +4,14 @@ import { DICTIONARIES, getTranslations } from '../src/i18n.ts';
 import { computeClockSnapshot, formatDurationCompact } from '../src/utils/time.ts';
 import { WaveDetector, computeRhythmGrade } from '../src/utils/waveDetector.ts';
 import { sideToLabel } from '../src/vision/tracker.ts';
-import type { HandState } from '../src/types.ts';
+import {
+  OneEuroFilter1D,
+  SideVoter,
+  assignStablePersonIds,
+  isWristRaisedNormalized,
+  matchHandsToPoses,
+} from '../src/vision/trackingMath.ts';
+import type { HandState, PersonPose } from '../src/types.ts';
 
 function makeHand(
   id: string,
@@ -160,4 +167,86 @@ test('computeRhythmGrade returns expected tiers', () => {
   assert.equal(computeRhythmGrade(3000), 'A');
   assert.equal(computeRhythmGrade(5500), 'S');
   assert.equal(computeRhythmGrade(9000), 'S+');
+});
+
+test('OneEuroFilter1D suppresses static jitter while tracking fast swings with low lag', () => {
+  const f = new OneEuroFilter1D(1.5, 0.28, 1.0);
+  // 静态抖动输入
+  const outputs: number[] = [];
+  for (let i = 0; i < 20; i++) {
+    const jitter = i % 2 === 0 ? 0.012 : -0.012;
+    outputs.push(f.filter(0.5 + jitter, i * 16));
+  }
+  const maxStaticDev = Math.max(...outputs.slice(5).map((v) => Math.abs(v - 0.5)));
+  assert.ok(maxStaticDev < 0.008, `Expected jitter suppression < 0.008, got ${maxStaticDev}`);
+
+  // 突然大幅快速挥动：滤波应快速跟上目标值
+  let val = 0;
+  for (let i = 20; i < 26; i++) {
+    val = f.filter(0.2, i * 16);
+  }
+  assert.ok(val < 0.28, `Expected fast response < 0.28, got ${val}`);
+});
+
+test('isWristRaisedNormalized scales by shoulder width and applies hysteresis', () => {
+  const shoulder = { x: 0.4, y: 0.4 };
+  const elbow = { x: 0.38, y: 0.58 };
+  // 远景小肩宽：手垂在 0.54 不应误判举起
+  assert.equal(isWristRaisedNormalized(shoulder, elbow, { x: 0.38, y: 0.54 }, 0.12, false), false);
+  // 举到胸肩上方应立即触发
+  assert.equal(isWristRaisedNormalized(shoulder, elbow, { x: 0.38, y: 0.43 }, 0.12, false), true);
+  // 保持态允许略低于触发线而不闪灭
+  assert.equal(isWristRaisedNormalized(shoulder, elbow, { x: 0.38, y: 0.47 }, 0.12, true), true);
+});
+
+test('assignStablePersonIds prevents P1/P2 swapping when detection order flips', () => {
+  const nextId = { value: 0 };
+  const frame1 = assignStablePersonIds(
+    [{ x: 0.25, y: 0.4 }, { x: 0.75, y: 0.4 }],
+    [],
+    1000,
+    nextId,
+  );
+  assert.deepEqual(frame1.assignedIds, [0, 1]);
+
+  // 下一帧 MediaPipe 把两人返回顺序反过来了
+  const frame2 = assignStablePersonIds(
+    [{ x: 0.76, y: 0.41 }, { x: 0.24, y: 0.39 }],
+    frame1.updatedTracked,
+    1033,
+    nextId,
+  );
+  assert.deepEqual(frame2.assignedIds, [1, 0]);
+});
+
+test('matchHandsToPoses uses global min-cost assignment with handedness hints', () => {
+  const person: PersonPose = {
+    personIndex: 0,
+    landmarks: [],
+    shoulderWidth: 0.2,
+    leftWrist: { x: 0.45, y: 0.45 },
+    rightWrist: { x: 0.55, y: 0.45 },
+  };
+  // 交叉挥舞时两只手靠近中线，借助 hintSide 确保准确绑回真实左/右手
+  const matches = matchHandsToPoses(
+    [
+      { index: 0, wrist: { x: 0.49, y: 0.45 }, hintSide: 'Right', hintScore: 0.92 },
+      { index: 1, wrist: { x: 0.51, y: 0.45 }, hintSide: 'Left', hintScore: 0.92 },
+    ],
+    [person],
+    new Map(),
+  );
+  const m0 = matches.find((m) => m.handIndex === 0);
+  const m1 = matches.find((m) => m.handIndex === 1);
+  assert.equal(m0?.side, 'Right');
+  assert.equal(m1?.side, 'Left');
+});
+
+test('SideVoter ignores single-frame flip noise', () => {
+  const voter = new SideVoter(5);
+  voter.vote('Left', 0.85);
+  voter.vote('Left', 0.85);
+  voter.vote('Left', 0.85);
+  // 单帧背面翻掌误判 Right，结果仍保持 Left
+  assert.equal(voter.vote('Right', 0.78), 'Left');
 });

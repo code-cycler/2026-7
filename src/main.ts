@@ -36,7 +36,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   soundEnabled: false,
   hideUi: false,
   simulateMode: 'auto',
-  yearPlacement: 'left',
+  yearPlacement: 'left-mid',
   perfMode: 'auto',
 };
 
@@ -786,7 +786,14 @@ class SixSevenApp {
     });
 
     document.getElementById('btn-year-pos')?.addEventListener('click', () => {
-      this.settings.yearPlacement = this.settings.yearPlacement === 'left' ? 'right' : 'left';
+      const cur = this.settings.yearPlacement;
+      if (cur === 'left' || cur === 'left-mid') {
+        this.settings.yearPlacement = 'left-bottom';
+      } else if (cur === 'left-bottom') {
+        this.settings.yearPlacement = 'right-mid';
+      } else {
+        this.settings.yearPlacement = 'left-mid';
+      }
       saveSettings(this.settings);
       this.syncUiFromSettings();
     });
@@ -1080,7 +1087,13 @@ class SixSevenApp {
 
     const yearPosBtn = document.getElementById('btn-year-pos');
     if (yearPosBtn) {
-      yearPosBtn.textContent = this.settings.yearPlacement === 'left' ? this.t.posLeft : this.t.posRight;
+      const p = this.settings.yearPlacement;
+      yearPosBtn.textContent =
+        p === 'left-bottom'
+          ? this.t.posLeftBottom
+          : p === 'right' || p === 'right-mid'
+            ? this.t.posRight
+            : this.t.posLeft;
     }
 
     document.getElementById('tog-mirror')?.classList.toggle('on', this.settings.mirror);

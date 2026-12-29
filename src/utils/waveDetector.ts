@@ -73,10 +73,11 @@ export class WaveDetector {
   update(hands: HandState[], nowMs: number, isCelebration: boolean): WaveMetrics {
     const dtSec = this.prevTimeMs > 0 ? Math.min(0.1, Math.max(0.008, (nowMs - this.prevTimeMs) / 1000)) : 1 / 60;
 
-    // 聚合同框多人中的 6 手与 7 手：优先取速度绝对值最大的一只，保证多人时谁嗨都能带动全场
+    // 聚合同框多人中的 6 手与 7 手：优先取置信度较高且速度绝对值最大的一只，过滤掉低置信度延续伪峰
     let hand6: HandState | null = null;
     let hand7: HandState | null = null;
     for (const h of hands) {
+      if (h.confidence < 0.25) continue;
       if (h.label === '6') {
         if (!hand6 || Math.abs(h.vy) > Math.abs(hand6.vy)) hand6 = h;
       } else {
@@ -129,11 +130,12 @@ export class WaveDetector {
       driverSignal = vy7;
     }
 
-    // 过零点翻转计数（每个完整上下周期有 2 次方向翻转）
-    const flipThresh = 0.22;
+    // 过零点翻转计数（每个完整上下周期有 2 次方向翻转），并限制瞬时速度毛刺
+    const safeSignal = Math.max(-4.5, Math.min(4.5, driverSignal));
+    const flipThresh = 0.24;
     let dirSign: -1 | 0 | 1 = this.lastDirSign;
-    if (driverSignal > flipThresh) dirSign = 1;
-    else if (driverSignal < -flipThresh) dirSign = -1;
+    if (safeSignal > flipThresh) dirSign = 1;
+    else if (safeSignal < -flipThresh) dirSign = -1;
 
     let flippedThisFrame = false;
     if (dirSign !== 0 && this.lastDirSign !== 0 && dirSign !== this.lastDirSign) {

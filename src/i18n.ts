@@ -67,6 +67,7 @@ export interface Translations {
   mapLeft7Right6: string;
   yearPos: string;
   posLeft: string;
+  posLeftBottom: string;
   posRight: string;
   maxPeople: string;
   peopleUnit: string;
@@ -189,8 +190,9 @@ const ZH: Translations = {
   mapLeft6Right7: '左 6 / 右 7',
   mapLeft7Right6: '左 7 / 右 6',
   yearPos: '202 位置',
-  posLeft: '左侧',
-  posRight: '右侧',
+  posLeft: '左中',
+  posLeftBottom: '左下',
+  posRight: '右中',
   maxPeople: '多人同框人数',
   peopleUnit: '人',
   optMirror: '画面镜像翻转',
@@ -330,8 +332,9 @@ const EN: Translations = {
   mapLeft6Right7: 'L: 6 / R: 7',
   mapLeft7Right6: 'L: 7 / R: 6',
   yearPos: '202 Side',
-  posLeft: 'Left',
-  posRight: 'Right',
+  posLeft: 'Left Mid',
+  posLeftBottom: 'Left Bottom',
+  posRight: 'Right Mid',
   maxPeople: 'Max People',
   peopleUnit: 'P',
   optMirror: 'Mirror Camera',

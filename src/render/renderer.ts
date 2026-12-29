@@ -470,9 +470,24 @@ export class SceneRenderer {
       : Math.max(58, Math.min(118, width * 0.088));
 
     const padX = isPortrait ? 20 : Math.max(28, width * 0.036);
-    const x = settings.yearPlacement === 'left' ? padX : width - padX;
-    const y = isPortrait ? height * 0.2 : height * 0.5;
-    const align: CanvasTextAlign = settings.yearPlacement === 'left' ? 'left' : 'right';
+    const placement =
+      settings.yearPlacement === 'right' || settings.yearPlacement === 'right-mid'
+        ? 'right-mid'
+        : settings.yearPlacement === 'left-bottom'
+          ? 'left-bottom'
+          : 'left-mid';
+    const isLeft = placement !== 'right-mid';
+    const x = isLeft ? padX : width - padX;
+    let y: number;
+    if (placement === 'left-bottom') {
+      // 放在左下角，并自动避开底部 Dock 与能量槽 HUD
+      const showHud = !settings.hideUi && settings.showRhythmHud;
+      y = height - (showHud ? (isPortrait ? 235 : 210) : 112);
+    } else {
+      // 左中 / 右中：横竖屏都位于中部左侧/右侧，避免与顶部时间与举起的双手冲突
+      y = isPortrait ? height * 0.46 : height * 0.5;
+    }
+    const align: CanvasTextAlign = isLeft ? 'left' : 'right';
 
     ctx.save();
     ctx.translate(x, y);
@@ -527,7 +542,7 @@ export class SceneRenderer {
       // 跨年态：在 202 旁边动态展示闪耀大号「6 → 7」/ 实时切换「2026 / 2027」
       const activeDigit = wave.smoothedHz > 0.9 && Math.floor(timeSec * (1.8 + wave.smoothedHz)) % 2 === 0 ? '6' : '7';
       const digitColor = activeDigit === '6' ? palette.primary : palette.secondary;
-      const dx = settings.yearPlacement === 'left' ? w202 + baseSize * 0.08 : -w202 - baseSize * 0.08;
+      const dx = isLeft ? w202 + baseSize * 0.08 : -w202 - baseSize * 0.08;
       ctx.font = `${font.weight} ${Math.round(baseSize * 1.04)}px ${font.family}`;
       if (!lowFx) {
         ctx.shadowColor = digitColor;

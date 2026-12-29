@@ -139,6 +139,6 @@ export interface AppSettings {
   soundEnabled: boolean;
   hideUi: boolean;
   simulateMode: 'auto' | 'countdown' | 'celebration';
-  yearPlacement: 'left' | 'right';
+  yearPlacement: 'left-mid' | 'left-bottom' | 'right-mid' | 'left' | 'right';
   perfMode: PerfMode;
 }
