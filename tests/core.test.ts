@@ -11,7 +11,11 @@ import {
   resolveDeviceProfile,
 } from '../src/utils/deviceProfile.ts';
 import { WaveDetector, computeRhythmGrade } from '../src/utils/waveDetector.ts';
-import { computeLeadingEdgeCentroid } from '../src/vision/motionTracker.ts';
+import {
+  buildActiveIntegralGrid,
+  computeLeadingEdgeCentroid,
+  queryIntegralActiveRatio,
+} from '../src/vision/motionTracker.ts';
 import {
   applyLowLightSharpenRGBA,
   applyRoiEdgeSharpenRGBA,
@@ -21,6 +25,7 @@ import {
   mapRoiPointToNormalized,
 } from '../src/vision/lowLightEnhance.ts';
 import {
+  OnnxHandDetector,
   detectYoloxPersonPresence,
   nmsHandBoxes,
   parseYoloxHeadFaceBoxes,
@@ -1464,4 +1469,56 @@ test('StaticClutterSuppressor suppresses static objects while sparing arm-linked
 
   // 手臂连通时永远不抑制
   assert.equal(sup.observeAndCheck(bagPt, 400, 500, 0.0, true, false), false);
+});
+
+test('buildActiveIntegralGrid and queryIntegralActiveRatio match brute-force counts in O(1)', () => {
+  const w = 12;
+  const h = 10;
+  const diff = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      diff[y * w + x] = (x * 7 + y * 5) % 3 === 0 ? 20 : 0;
+    }
+  }
+  const integral = buildActiveIntegralGrid(diff, w, h);
+  const cases: Array<[number, number, number, number]> = [
+    [0, 0, w - 1, h - 1],
+    [2, 3, 7, 8],
+    [5, 5, 5, 5],
+    [-3, -2, 4, 3], // 自动裁剪越界坐标
+    [9, 6, 15, 14],
+  ];
+  for (const [x0, y0, x1, y1] of cases) {
+    const cx0 = Math.max(0, Math.min(w - 1, x0));
+    const cx1 = Math.max(0, Math.min(w - 1, x1));
+    const cy0 = Math.max(0, Math.min(h - 1, y0));
+    const cy1 = Math.max(0, Math.min(h - 1, y1));
+    let brute = 0;
+    for (let y = cy0; y <= cy1; y++) {
+      for (let x = cx0; x <= cx1; x++) {
+        if (diff[y * w + x] > 0) brute += 1;
+      }
+    }
+    const area = (cx1 - cx0 + 1) * (cy1 - cy0 + 1);
+    const got = queryIntegralActiveRatio(integral, w, h, x0, y0, x1, y1);
+    assert.ok(
+      Math.abs(got - brute / area) < 1e-9,
+      `Mismatch for [${x0},${y0},${x1},${y1}]: got ${got}, expected ${brute / area}`,
+    );
+  }
+  // 退化空矩形与全零图返回 0
+  assert.equal(queryIntegralActiveRatio(integral, w, h, 8, 5, 4, 5), 0);
+  const zeros = buildActiveIntegralGrid(new Uint8Array(w * h), w, h);
+  assert.equal(queryIntegralActiveRatio(zeros, w, h, 0, 0, w - 1, h - 1), 0);
+});
+
+test('OnnxHandDetector stays safe on reset/dispose and reports worker flag off before init', () => {
+  const det = new OnnxHandDetector();
+  assert.equal(det.isReady(), false);
+  assert.equal(det.isUsingWorker(), false);
+  det.reset();
+  assert.deepEqual(det.getFreshBoxes(1000, 1.0), []);
+  assert.deepEqual(det.getRecentHeadFaceBoxes(1000, 1.0), []);
+  det.dispose();
+  assert.equal(det.isReady(), false);
 });

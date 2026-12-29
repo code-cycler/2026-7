@@ -77,7 +77,7 @@ const UNLIMITED_MAX_POSES = 5;
 const UNLIMITED_MAX_HANDS = 10;
 const INFER_DIM_SINGLE_FAST = 384; // 实时帧耗过高时回退尺寸
 const INFER_DIM_SINGLE = 416; // 单人精追默认推理尺寸（平衡暗光侧手与 >=30 FPS）
-const ROI_SIZE = 192; // 单人局部 ROI 放大精检小画布边长
+const ROI_SIZE = 160; // 单人局部 ROI 放大精检小画布边长（较 192 像素量降 31%）
 
 interface PrevHandRecord {
   wrist: Point2D;
@@ -187,6 +187,7 @@ export class VisionTracker {
   private cachedPoseResult: { landmarks?: NormalizedLandmark[][] } = { landmarks: [] };
   private inferCanvas: HTMLCanvasElement | null = null;
   private inferCtx: CanvasRenderingContext2D | null = null;
+  private flushCanvas: HTMLCanvasElement | null = null;
   private roiCanvas: HTMLCanvasElement | null = null;
   private roiCtx: CanvasRenderingContext2D | null = null;
   private inferTick = 0;
@@ -198,6 +199,7 @@ export class VisionTracker {
   private skinRejectedCount = 0;
   private clutterRejectedCount = 0;
   private roiTurnToggle = 0;
+  private lastRoiRescueMs = 0;
   private adaptiveIntervalBoostMs = 0;
   private smoothFps = 0;
   private onnx = new OnnxHandDetector();
@@ -229,6 +231,7 @@ export class VisionTracker {
     this.lastPoseDetectMs = 0;
     this.lastVideoTime = -1;
     this.lastDetectMs = 0;
+    this.lastRoiRescueMs = 0;
     this.lastFrame = null;
     if (clearDiagnostics) {
       this.roiRescueHits = 0;
@@ -237,6 +240,10 @@ export class VisionTracker {
       this.faceRejectedCount = 0;
       this.skinRejectedCount = 0;
       this.clutterRejectedCount = 0;
+      this.lastFraming = 'standing';
+      this.pendingFraming = 'standing';
+      this.framingStableCount = 0;
+      this.flushMediaPipeTrackers();
     }
     this.skinModel.reset();
     this.clutterSuppressor.reset();
@@ -244,6 +251,37 @@ export class VisionTracker {
     this.cachedFaceRegionsMs = -1;
     this.onnx.reset();
     this.motion.reset();
+  }
+
+  /**
+   * 喂 1 帧 64×64 纯黑图强制 MediaPipe VIDEO 内部图丢弃旧视频的 ROI 跟踪框，
+   * 根治同机位切换视频（如 11→07）时白椅背被延续识别为坐姿人的残留问题。
+   */
+  private flushMediaPipeTrackers(): void {
+    if (!this.ready || !this.poseLandmarker || !this.handLandmarker) return;
+    if (typeof document === 'undefined') return;
+    if (!this.flushCanvas) {
+      this.flushCanvas = document.createElement('canvas');
+      this.flushCanvas.width = 64;
+      this.flushCanvas.height = 64;
+      const fCtx = this.flushCanvas.getContext('2d');
+      if (fCtx) {
+        fCtx.fillStyle = '#000000';
+        fCtx.fillRect(0, 0, 64, 64);
+      }
+    }
+    const ts = Math.max(this.lastInferTsMs + 1, Math.round(performance.now()));
+    this.lastInferTsMs = ts;
+    try {
+      this.poseLandmarker.detectForVideo(this.flushCanvas, ts);
+    } catch {
+      // 忽略单帧 flush 异常
+    }
+    try {
+      this.handLandmarker.detectForVideo(this.flushCanvas, ts);
+    } catch {
+      // 忽略单帧 flush 异常
+    }
   }
 
   getDiagnostics(): {
@@ -962,8 +1000,15 @@ export class VisionTracker {
         void this.onnx.init();
       } else {
         if (!opts.forceInfer) {
-          const onnxInterval =
-            opts.onnxIntervalMs ?? (priority === 'quality' ? 45 : 55);
+          // 自适应调度：桌面单人已有 2 只手由 MediaPipe 稳追时放宽 ONNX 到 95ms，缺手立即切回 42ms 满血补位
+          const hasFullMediaPipeHands =
+            priority === 'fps' &&
+            (opts.maxPeople === 1 || this.trackedPersons.length <= 1) &&
+            rawCandidates.length >= 2;
+          const baseOnnxInterval = opts.onnxIntervalMs ?? (priority === 'quality' ? 45 : 42);
+          const onnxInterval = hasFullMediaPipeHands
+            ? Math.max(baseOnnxInterval, 95)
+            : baseOnnxInterval;
           this.onnx.scheduleIfIdle(
             video,
             nowMs,
@@ -1014,7 +1059,12 @@ export class VisionTracker {
           : [];
 
     const colorGrid = this.motion.getColorGrid();
-    if (colorGrid && skinCalibrationBoxes.length > 0) {
+    // 肤色模型每 5 帧刷新一次（未校准时立即校准），省下 80% 像素采样开销
+    if (
+      colorGrid &&
+      skinCalibrationBoxes.length > 0 &&
+      (!this.skinModel.isCalibrated(nowMs) || this.inferTick % 5 === 1)
+    ) {
       this.skinModel.updateFromFaceBoxes(colorGrid, skinCalibrationBoxes, nowMs);
     }
 
@@ -1120,8 +1170,7 @@ export class VisionTracker {
           this.skinRejectedCount += 1;
           continue;
         }
-        const handMotion =
-          this.motion.findMotionCentroid(rawAnchor, 0.08, 0.12)?.energy ?? 0;
+        const handMotion = this.motion.getRegionMotionEnergy(rawAnchor, 0.08, 0.12);
         const confirmedSkin = skin.calibrated && skin.skinRatio >= 0.22;
         if (
           this.clutterSuppressor.observeAndCheck(
@@ -1257,7 +1306,8 @@ export class VisionTracker {
       enableRoiRescue &&
       (opts.maxPeople === 1 || corridors.length <= 1) &&
       this.roiHandLandmarker !== null &&
-      (Boolean(opts.forceInfer) || this.lastInferCostMs < 26);
+      (Boolean(opts.forceInfer) ||
+        (this.lastInferCostMs < 26 && nowMs - this.lastRoiRescueMs >= 60));
     if (isSingleRescueAllowed) {
       const soloPerson = persons[0];
       const soloPid = soloPerson?.personIndex ?? 0;
@@ -1313,8 +1363,7 @@ export class VisionTracker {
             this.faceRejectedCount += 1;
             return false;
           }
-          const boxMotion =
-            this.motion.findMotionCentroid({ x: b.cx, y: b.cy }, 0.08, 0.12)?.energy ?? 0;
+          const boxMotion = this.motion.getRegionMotionEnergy({ x: b.cx, y: b.cy }, 0.08, 0.12);
           const hintArmLink = this.hasPoseArmLink({ x: b.cx, y: b.cy }, soloPerson);
           if (!hasPersonContext) {
             const allowed = shouldAllowOnnxBoxWithoutPerson({
@@ -1384,6 +1433,7 @@ export class VisionTracker {
         for (let ci = 0; ci < ordered.length; ci++) {
           const target = ordered[ci];
           const boxRatio = Math.max(0.38, Math.min(0.5, soloSw * 1.65));
+          this.lastRoiRescueMs = nowMs;
           const rescued = this.runRoiHandRescue(video, target.center, opts.mirror, boxRatio);
           if (!rescued) continue;
 
@@ -1599,8 +1649,7 @@ export class VisionTracker {
         const boxCenter = { x: box.cx, y: box.cy };
         let rawAnchor = clampToVisibleEdge(computeOnnxBoxAnchor(box));
         const boxArmLink = this.hasPoseArmLink(boxCenter, ownerPerson);
-        const boxMotionEnergy =
-          this.motion.findMotionCentroid(boxCenter, 0.08, 0.12)?.energy ?? 0;
+        const boxMotionEnergy = this.motion.getRegionMotionEnergy(boxCenter, 0.08, 0.12);
         const boxInFace = isPointInFaceExclusionZone(
           rawAnchor,
           ownerPerson,

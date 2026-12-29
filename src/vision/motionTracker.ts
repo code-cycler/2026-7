@@ -18,6 +18,66 @@ const GRID_H = 96;
 const TOTAL_PIXELS = GRID_W * GRID_H;
 
 /**
+ * 构建活跃差分像素的二维前缀和积分图（单遍 O(W·H)，供 O(1) 矩形运动能量查询）。
+ * 输出尺寸固定为 (width + 1) * (height + 1)。
+ */
+export function buildActiveIntegralGrid(
+  diff: Uint8Array,
+  width: number,
+  height: number,
+  out?: Uint32Array,
+): Uint32Array {
+  const stride = width + 1;
+  const needed = stride * (height + 1);
+  const integral = out && out.length >= needed ? out : new Uint32Array(needed);
+  integral.fill(0, 0, stride);
+  for (let y = 0; y < height; y++) {
+    const diffRow = y * width;
+    const prevRow = y * stride;
+    const currRow = (y + 1) * stride;
+    integral[currRow] = 0;
+    let rowSum = 0;
+    for (let x = 0; x < width; x++) {
+      rowSum += diff[diffRow + x] > 0 ? 1 : 0;
+      integral[currRow + x + 1] = integral[prevRow + x + 1] + rowSum;
+    }
+  }
+  return integral;
+}
+
+/**
+ * O(1) 查表计算矩形 [x0..x1, y0..y1]（闭区间，自动裁剪）内的活跃像素占比（0..1）。
+ */
+export function queryIntegralActiveRatio(
+  integral: Uint32Array,
+  width: number,
+  height: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+): number {
+  const cx0 = Math.max(0, Math.min(width - 1, Math.floor(x0)));
+  const cx1 = Math.max(0, Math.min(width - 1, Math.floor(x1)));
+  const cy0 = Math.max(0, Math.min(height - 1, Math.floor(y0)));
+  const cy1 = Math.max(0, Math.min(height - 1, Math.floor(y1)));
+  if (cx1 < cx0 || cy1 < cy0) return 0;
+
+  const stride = width + 1;
+  const ax = cx0;
+  const ay = cy0;
+  const bx = cx1 + 1;
+  const by = cy1 + 1;
+  const count =
+    integral[by * stride + bx] -
+    integral[ay * stride + bx] -
+    integral[by * stride + ax] +
+    integral[ay * stride + ax];
+  const area = Math.max(1, (cx1 - cx0 + 1) * (cy1 - cy0 + 1));
+  return count / area;
+}
+
+/**
  * 方向感知前缘质心计算（专治暗光 + 低快门模糊拖尾导致贴纸滞后半拍）：
  * - 先用平方加权算基础质心 (baseYGrid) 与活跃像素统计
  * - 当 |velocityY| > 0.35 时，位于运动前缘方向的像素给予 2.8x 权重，后方旧残影仅 0.3x
@@ -113,6 +173,7 @@ export class MotionTracker {
   private useBufA = true;
   private hasPrev = false;
   private diffMap: Uint8Array = new Uint8Array(TOTAL_PIXELS);
+  private activeIntegral: Uint32Array = new Uint32Array((GRID_W + 1) * (GRID_H + 1));
   private lastRgba: Uint8ClampedArray | null = null;
   private lastVideoTime = -1;
   private ready = false;
@@ -206,14 +267,29 @@ export class MotionTracker {
       // 全局光照/自动曝光突变保护（如走廊灯光闪烁发绿）：
       if (activeCount / TOTAL_PIXELS > 0.42) {
         diff.fill(0);
+        this.activeIntegral.fill(0);
         this.ready = false;
       } else {
+        buildActiveIntegralGrid(diff, GRID_W, GRID_H, this.activeIntegral);
         this.ready = true;
       }
     }
 
     this.hasPrev = true;
     this.useBufA = !this.useBufA;
+  }
+
+  /**
+   * O(1) 积分图查表返回归一化矩形区域内的运动能量（0..1，与 findMotionCentroid 同口径）。
+   */
+  getRegionMotionEnergy(center: Point2D, radiusX: number, radiusY: number): number {
+    if (!this.ready) return 0;
+    const x0 = Math.floor((center.x - radiusX) * GRID_W);
+    const x1 = Math.ceil((center.x + radiusX) * GRID_W);
+    const y0 = Math.floor((center.y - radiusY) * GRID_H);
+    const y1 = Math.ceil((center.y + radiusY) * GRID_H);
+    const activeRatio = queryIntegralActiveRatio(this.activeIntegral, GRID_W, GRID_H, x0, y0, x1, y1);
+    return Math.min(1, activeRatio / 0.18);
   }
 
   /**
@@ -256,6 +332,7 @@ export class MotionTracker {
     this.ready = false;
     this.avgLuma = 128;
     this.diffMap.fill(0);
+    this.activeIntegral.fill(0);
     this.lastRgba = null;
   }
 }

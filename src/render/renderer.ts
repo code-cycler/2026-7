@@ -116,6 +116,11 @@ export function computeVideoRect(
 export class SceneRenderer {
   private stickers = new Map<string, SmoothedSticker>();
   private grainCanvas: HTMLCanvasElement | null = null;
+  private bgCacheCanvas: HTMLCanvasElement | null = null;
+  private bgCacheKey = '';
+  private vignetteCacheCanvas: HTMLCanvasElement | null = null;
+  private vignetteCacheKey = '';
+  private personById = new Map<number, PersonPose>();
   private yearFlipProgress = 0;
   private rgbaCache = new Map<string, string>();
 
@@ -275,19 +280,30 @@ export class SceneRenderer {
     intensity: number,
     lowFx: boolean,
   ): void {
-    // 先铺底色（主题暗场渐变衬底，优先适应视频宽度时的上下/左右留白更有氛围感）
-    const bgGrad = ctx.createRadialGradient(
-      width * 0.5,
-      height * 0.5,
-      Math.min(width, height) * 0.15,
-      width * 0.5,
-      height * 0.5,
-      Math.max(width, height) * 0.78,
-    );
-    bgGrad.addColorStop(0, this.hexToRgba(palette.glow, 0.14 + intensity * 0.1));
-    bgGrad.addColorStop(1, '#06060b');
-    ctx.fillStyle = bgGrad;
-    ctx.fillRect(0, 0, width, height);
+    // 离屏缓存静态底图（仅尺寸或主题变化时重建一次，替代每帧全屏 createRadialGradient）
+    const bgKey = `${width}x${height}|${palette.glow}`;
+    if (!this.bgCacheCanvas || this.bgCacheKey !== bgKey) {
+      if (!this.bgCacheCanvas) this.bgCacheCanvas = document.createElement('canvas');
+      this.bgCacheCanvas.width = Math.max(1, width);
+      this.bgCacheCanvas.height = Math.max(1, height);
+      const bCtx = this.bgCacheCanvas.getContext('2d');
+      if (bCtx) {
+        const bgGrad = bCtx.createRadialGradient(
+          width * 0.5,
+          height * 0.5,
+          Math.min(width, height) * 0.15,
+          width * 0.5,
+          height * 0.5,
+          Math.max(width, height) * 0.78,
+        );
+        bgGrad.addColorStop(0, this.hexToRgba(palette.glow, 0.2));
+        bgGrad.addColorStop(1, '#06060b');
+        bCtx.fillStyle = bgGrad;
+        bCtx.fillRect(0, 0, width, height);
+      }
+      this.bgCacheKey = bgKey;
+    }
+    ctx.drawImage(this.bgCacheCanvas, 0, 0, width, height);
 
     const hasVideo = !isDemo && video && video.readyState >= 2 && video.videoWidth > 0;
 
@@ -295,12 +311,9 @@ export class SceneRenderer {
       const { dx, dy, dw, dh } = vRect;
 
       ctx.save();
-      // lowFx 下跳过全屏像素级 ctx.filter，改用下面轻量遮罩，大幅降低手机 GPU/CPU 开销
+      // lowFx 及默认 dark-neon 均跳过全屏像素级 ctx.filter 卷积，改用下方轻量色罩大幅提帧
       if (!lowFx) {
         switch (settings.filterMode) {
-          case 'dark-neon':
-            ctx.filter = 'contrast(1.18) saturate(0.88) brightness(0.62)';
-            break;
           case 'vaporwave':
             ctx.filter = 'contrast(1.12) saturate(1.45) brightness(0.76) hue-rotate(-14deg)';
             break;
@@ -310,6 +323,7 @@ export class SceneRenderer {
           case 'noir-grain':
             ctx.filter = 'grayscale(1) contrast(1.42) brightness(0.72)';
             break;
+          case 'dark-neon':
           case 'none':
           default:
             ctx.filter = 'none';
@@ -333,9 +347,11 @@ export class SceneRenderer {
       ctx.strokeRect(dx, dy, dw, dh);
       ctx.restore();
 
-      // 叠加主题暗场色罩让 67 霓虹字炸裂跳出来
+      // 叠加主题暗场色罩让 67 霓虹字炸裂跳出来（替代昂贵的全屏 ctx.filter 卷积）
       if (settings.filterMode === 'dark-neon') {
-        ctx.fillStyle = lowFx ? 'rgba(8, 6, 18, 0.5)' : palette.bgTint;
+        ctx.fillStyle = 'rgba(6, 5, 16, 0.34)';
+        ctx.fillRect(dx, dy, dw, dh);
+        ctx.fillStyle = palette.bgTint;
         ctx.fillRect(dx, dy, dw, dh);
       } else if (settings.filterMode === 'vaporwave') {
         const grad = ctx.createLinearGradient(0, 0, width, height);
@@ -424,31 +440,45 @@ export class SceneRenderer {
     intensity: number,
     isCelebration: boolean,
     beatPulse: number,
-    lowFx: boolean,
+    _lowFx: boolean,
   ): void {
-    const vig = ctx.createRadialGradient(
-      width / 2,
-      height / 2,
-      Math.min(width, height) * 0.3,
-      width / 2,
-      height / 2,
-      Math.max(width, height) * 0.72,
-    );
-    vig.addColorStop(0, 'rgba(0,0,0,0)');
-    vig.addColorStop(1, 'rgba(0,0,0,0.58)');
-    ctx.fillStyle = vig;
-    ctx.fillRect(0, 0, width, height);
+    // 离屏缓存静态暗角（仅尺寸变化时重建一次）
+    const vigKey = `${width}x${height}`;
+    if (!this.vignetteCacheCanvas || this.vignetteCacheKey !== vigKey) {
+      if (!this.vignetteCacheCanvas) this.vignetteCacheCanvas = document.createElement('canvas');
+      this.vignetteCacheCanvas.width = Math.max(1, width);
+      this.vignetteCacheCanvas.height = Math.max(1, height);
+      const vCtx = this.vignetteCacheCanvas.getContext('2d');
+      if (vCtx) {
+        const vig = vCtx.createRadialGradient(
+          width / 2,
+          height / 2,
+          Math.min(width, height) * 0.3,
+          width / 2,
+          height / 2,
+          Math.max(width, height) * 0.72,
+        );
+        vig.addColorStop(0, 'rgba(0,0,0,0)');
+        vig.addColorStop(1, 'rgba(0,0,0,0.58)');
+        vCtx.fillStyle = vig;
+        vCtx.fillRect(0, 0, width, height);
+      }
+      this.vignetteCacheKey = vigKey;
+    }
+    ctx.drawImage(this.vignetteCacheCanvas, 0, 0, width, height);
 
     const glowStrength = (isCelebration ? 0.25 : 0.05) + intensity * 0.45 + beatPulse * 0.2;
     if (glowStrength > 0.08) {
+      // 双层描边模拟霓虹光边（彻底消除每帧全屏 shadowBlur = 24）
       ctx.save();
+      ctx.strokeStyle = palette.secondary;
+      ctx.globalAlpha = Math.min(0.24, glowStrength * 0.2);
+      ctx.lineWidth = 24 + intensity * 20;
+      ctx.strokeRect(0, 0, width, height);
+
       ctx.strokeStyle = palette.primary;
-      ctx.globalAlpha = Math.min(0.65, glowStrength * 0.55);
-      ctx.lineWidth = 10 + intensity * 14;
-      if (!lowFx) {
-        ctx.shadowColor = palette.secondary;
-        ctx.shadowBlur = 24;
-      }
+      ctx.globalAlpha = Math.min(0.62, glowStrength * 0.52);
+      ctx.lineWidth = 8 + intensity * 12;
       ctx.strokeRect(0, 0, width, height);
       ctx.restore();
     }
@@ -663,9 +693,13 @@ export class SceneRenderer {
     lowFx: boolean,
   ): void {
     const activeIds = new Set<string>();
-    // 统计去重后的人物数量（用于多人贴纸缩放与徽章）
+    // O(1) 构建人物索引 Map，消除内层循环反复 persons.find 的 O(H·P) 开销
+    this.personById.clear();
     const uniquePersonIds = new Set<number>();
-    for (const p of frame.persons) uniquePersonIds.add(p.personIndex);
+    for (const p of frame.persons) {
+      this.personById.set(p.personIndex, p);
+      uniquePersonIds.add(p.personIndex);
+    }
     for (const h of frame.hands) uniquePersonIds.add(h.personIndex);
     const peopleCount = Math.max(1, uniquePersonIds.size);
 
@@ -676,7 +710,7 @@ export class SceneRenderer {
       // 关键：精确映射到真实视频矩形 vRect，彻底消除横/竖屏比例不一致造成的贴纸偏移！
       const tx = vRect.dx + h.anchor.x * vRect.dw;
       const ty = vRect.dy + h.anchor.y * vRect.dh;
-      const person = frame.persons.find((p) => p.personIndex === h.personIndex);
+      const person = this.personById.get(h.personIndex);
       // 竖屏近景/坐姿下 shoulderWidth 常达 0.6–0.78，柔和映射避免 6/7 贴纸过大遮脸
       const shoulderFactor = person
         ? Math.max(0.82, Math.min(1.16, 0.78 + person.shoulderWidth * 0.52))
@@ -856,16 +890,11 @@ export class SceneRenderer {
         ctx.fillStyle = color;
         ctx.fillText(st.label, 0, 0);
       } else {
-        // 街头积木 (solid) / 像素街机 (pixel)：立体硬投影 + 高对比粗描边 + 渐变填充
-        if (lowFx) {
-          ctx.lineWidth = Math.max(12, digitSize * (font.strokeWidthRatio + 0.05));
-          ctx.lineJoin = 'round';
-          ctx.strokeStyle = this.hexToRgba(color, 0.34);
-          ctx.strokeText(st.label, 0, 0);
-        } else {
-          ctx.shadowColor = color;
-          ctx.shadowBlur = 18 + intensity * 10;
-        }
+        // 街头积木 (solid) / 像素街机 (pixel)：双层描边外发光（零 shadowBlur 高性能版）+ 立体硬投影
+        ctx.lineWidth = Math.max(12, digitSize * (font.strokeWidthRatio + 0.055));
+        ctx.lineJoin = vStyle === 'pixel' ? 'miter' : 'round';
+        ctx.strokeStyle = this.hexToRgba(color, lowFx ? 0.28 : 0.34);
+        ctx.strokeText(st.label, 0, 0);
         if (intensity > 0.55) {
           const offset = 4 + intensity * 8;
           ctx.save();
@@ -959,11 +988,12 @@ export class SceneRenderer {
     ctx.fillStyle = this.hexToRgba('#ffffff', 0.84);
     ctx.fillText(`${clock.dateText} · ${clock.weekdayText}`, width / 2, topY + 8);
 
-    // 第二行：实时时间 HH:MM:SS
+    // 第二行：实时时间 HH:MM:SS（轻描边替代高频 shadowBlur）
     ctx.font = `900 ${Math.round(timeSize)}px "Orbitron", ${font.family}`;
     if (!lowFx) {
-      ctx.shadowColor = palette.accent;
-      ctx.shadowBlur = 12;
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = this.hexToRgba(palette.accent, 0.32);
+      ctx.strokeText(clock.timeText, width / 2, topY + dateSize + 13);
     }
     ctx.fillStyle = '#ffffff';
     ctx.fillText(clock.timeText, width / 2, topY + dateSize + 13);
@@ -1202,13 +1232,13 @@ export class SceneRenderer {
       grad.addColorStop(0.55, palette.primary);
       grad.addColorStop(1, palette.secondary);
       ctx.fillStyle = grad;
-      if (!lowFx) {
-        ctx.shadowColor = palette.primary;
-        ctx.shadowBlur = 10;
-      }
       this.roundRect(ctx, trackX, trackY, fillW, trackH, 5);
       ctx.fill();
-      ctx.shadowBlur = 0;
+      if (!lowFx) {
+        ctx.strokeStyle = this.hexToRgba(palette.primary, 0.35);
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
     }
 
     // 得分 / Combo / 评级

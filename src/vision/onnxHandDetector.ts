@@ -302,18 +302,33 @@ export function parseYoloxPostOutput(
   return nmsHandBoxes(merged, 0.45);
 }
 
+import type { OnnxWorkerRequest, OnnxWorkerResponse } from './onnxWorker.ts';
+
 type OrtModule = typeof import('onnxruntime-web/wasm');
 type OrtSession = import('onnxruntime-web/wasm').InferenceSession;
 
+interface PendingWorkerMeta {
+  nowMs: number;
+  captureMs: number;
+  captureVideoTime: number;
+  generation: number;
+  resolveSync?: (boxes: OnnxHandBox[]) => void;
+}
+
 /**
  * 异步非阻塞轻量 ONNX 全向手部检测器（YOLOX-Nano-Body-Head-Face-HandLR-Dist，Apache-2.0）：
- * - 后台静默加载，绝不卡首屏或阻塞 MediaPipe
- * - 直接采用纯 WASM-SIMD（因内嵌 GatherND 在 WebGPU JSEP 下不兼容；实测纯 WASM 仅 17–23ms 且 0 控制台报错）
- * - 主循环通过 scheduleIfIdle 异步触发 + getFreshBoxes 无等待读取，主线程零阻塞
+ * - 优先迁入独立 Web Worker（彻底释放主线程 ~22ms/次 WASM 阻塞，Transferable 零拷贝传递张量）
+ * - Worker 不可用或启动失败时无缝回退至主线程 WASM-SIMD
+ * - 通过 generation 代次计数彻底杜绝连续切换视频时旧推理结果串帧污染新视频
  */
 export class OnnxHandDetector {
   private ort: OrtModule | null = null;
   private session: OrtSession | null = null;
+  private worker: Worker | null = null;
+  private useWorker = false;
+  private nextReqId = 1;
+  private generation = 0;
+  private pendingWorker = new Map<number, PendingWorkerMeta>();
   private inputName = '';
   private outputName = '';
   private inputW = DEFAULT_ONNX_INPUT_W;
@@ -348,6 +363,10 @@ export class OnnxHandDetector {
     return this.ready;
   }
 
+  isUsingWorker(): boolean {
+    return this.useWorker;
+  }
+
   getInputSize(): { w: number; h: number } {
     return { w: this.inputW, h: this.inputH };
   }
@@ -362,6 +381,103 @@ export class OnnxHandDetector {
     };
   }
 
+  private tryInitWorker(resolvedModelUrl: string): Promise<boolean> {
+    if (typeof Worker === 'undefined') return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+
+      let worker: Worker;
+      try {
+        worker = new Worker(new URL('./onnxWorker.ts', import.meta.url), { type: 'module' });
+      } catch {
+        finish(false);
+        return;
+      }
+
+      const timer = setTimeout(() => {
+        if (!settled) {
+          worker.terminate();
+          finish(false);
+        }
+      }, 15000);
+
+      worker.onmessage = (evt: MessageEvent<OnnxWorkerResponse>) => {
+        const msg = evt.data;
+        if (!msg) return;
+        if (msg.type === 'ready') {
+          clearTimeout(timer);
+          if (this.disposed) {
+            worker.postMessage({ type: 'dispose' } satisfies OnnxWorkerRequest);
+            worker.terminate();
+            finish(false);
+            return;
+          }
+          this.worker = worker;
+          this.useWorker = true;
+          this.inputW = msg.inputW;
+          this.inputH = msg.inputH;
+          this.provider = 'wasm';
+          this.ready = true;
+          finish(true);
+          return;
+        }
+        if (msg.type === 'result') {
+          const meta = this.pendingWorker.get(msg.reqId);
+          this.pendingWorker.delete(msg.reqId);
+          this.inFlight = this.pendingWorker.size > 0;
+          if (!meta || this.disposed) return;
+          if (meta.generation === this.generation) {
+            this.latestBoxes = msg.boxes;
+            this.latestHeadFaceBoxes = msg.headFaceBoxes;
+            this.latestHasPerson = msg.hasPerson;
+            this.latestTimestampMs = meta.nowMs;
+            this.latestCaptureMs = meta.captureMs;
+            this.latestVideoTime = meta.captureVideoTime;
+            this.smoothInferMs =
+              this.smoothInferMs > 0 ? this.smoothInferMs * 0.8 + msg.costMs * 0.2 : msg.costMs;
+          }
+          meta.resolveSync?.(meta.generation === this.generation ? msg.boxes : []);
+          return;
+        }
+        if (msg.type === 'error') {
+          if (msg.reqId !== undefined) {
+            const meta = this.pendingWorker.get(msg.reqId);
+            this.pendingWorker.delete(msg.reqId);
+            this.inFlight = this.pendingWorker.size > 0;
+            meta?.resolveSync?.([]);
+          } else {
+            clearTimeout(timer);
+            this.error = msg.message;
+            worker.terminate();
+            finish(false);
+          }
+        }
+      };
+
+      worker.onerror = () => {
+        clearTimeout(timer);
+        if (!settled) {
+          worker.terminate();
+          finish(false);
+          return;
+        }
+        // 运行中 Worker 异常：清光挂起任务避免卡死
+        for (const meta of this.pendingWorker.values()) {
+          meta.resolveSync?.([]);
+        }
+        this.pendingWorker.clear();
+        this.inFlight = false;
+      };
+
+      worker.postMessage({ type: 'init', modelUrl: resolvedModelUrl } satisfies OnnxWorkerRequest);
+    });
+  }
+
   async init(): Promise<boolean> {
     if (this.ready) return true;
     if (this.loading) return false;
@@ -370,6 +486,15 @@ export class OnnxHandDetector {
     this.error = null;
 
     try {
+      const resolvedUrl =
+        typeof window !== 'undefined' ? new URL(this.modelUrl, window.location.href).href : this.modelUrl;
+
+      // 优先使用独立 Web Worker，完全解放主线程渲染与 MediaPipe
+      const workerOk = await this.tryInitWorker(resolvedUrl);
+      if (workerOk) return true;
+      if (this.disposed) return false;
+
+      // 回退：主线程 WASM-SIMD
       const ort = await import('onnxruntime-web/wasm');
       this.ort = ort;
       ort.env.wasm.wasmPaths = ORT_WASM_CDN;
@@ -377,7 +502,7 @@ export class OnnxHandDetector {
       ort.env.wasm.numThreads = 1;
       ort.env.logLevel = 'error';
 
-      const sess = await ort.InferenceSession.create(this.modelUrl, {
+      const sess = await ort.InferenceSession.create(resolvedUrl, {
         executionProviders: ['wasm'],
         graphOptimizationLevel: 'all',
       });
@@ -401,6 +526,7 @@ export class OnnxHandDetector {
       }
 
       this.session = sess;
+      this.useWorker = false;
       this.provider = 'wasm';
       this.inputName = inName;
       this.outputName = outName;
@@ -445,7 +571,7 @@ export class OnnxHandDetector {
     return this.inputBuf;
   }
 
-  /** 异步非阻塞触发一次推理（主线程零等待） */
+  /** 异步非阻塞触发一次推理（主线程零等待，优先 Transferable 零拷贝发给 Web Worker） */
   scheduleIfIdle(
     video: HTMLVideoElement,
     nowMs: number,
@@ -453,23 +579,52 @@ export class OnnxHandDetector {
     avgLuma: number,
     minIntervalMs = 50,
   ): void {
-    if (!this.ready || !this.session || !this.ort || this.inFlight) return;
+    if (!this.ready || this.inFlight) return;
+    if (!this.useWorker && (!this.session || !this.ort)) return;
     if (nowMs - this.lastRunStartMs < minIntervalMs) return;
 
     const buf = this.fillInputBuffer(video, avgLuma);
     if (!buf) return;
 
-    this.inFlight = true;
-    this.lastRunStartMs = nowMs;
     const captureMs = nowMs;
     const captureVideoTime = video.currentTime;
+    const reqGen = this.generation;
+
+    if (this.useWorker && this.worker) {
+      const reqId = this.nextReqId++;
+      const copy = buf.slice();
+      this.inFlight = true;
+      this.lastRunStartMs = nowMs;
+      this.pendingWorker.set(reqId, {
+        nowMs,
+        captureMs,
+        captureVideoTime,
+        generation: reqGen,
+      });
+      this.worker.postMessage(
+        {
+          type: 'run',
+          reqId,
+          buffer: copy.buffer,
+          width: this.inputW,
+          height: this.inputH,
+          mirror,
+        } satisfies OnnxWorkerRequest,
+        [copy.buffer],
+      );
+      return;
+    }
+
+    if (!this.session || !this.ort) return;
+    this.inFlight = true;
+    this.lastRunStartMs = nowMs;
     const t0 = performance.now();
     const tensor = new this.ort.Tensor('float32', buf.slice(), [1, 3, this.inputH, this.inputW]);
 
     this.session
       .run({ [this.inputName]: tensor })
       .then((results) => {
-        if (this.disposed) return;
+        if (this.disposed || reqGen !== this.generation) return;
         const out = results[this.outputName];
         const data = out?.data;
         if (data instanceof Float32Array) {
@@ -504,13 +659,43 @@ export class OnnxHandDetector {
     mirror: boolean,
     avgLuma: number,
   ): Promise<OnnxHandBox[]> {
-    if (!this.ready || !this.session || !this.ort) return [];
+    if (!this.ready) return [];
     const buf = this.fillInputBuffer(video, avgLuma);
     if (!buf) return [];
+    const reqGen = this.generation;
+
+    if (this.useWorker && this.worker) {
+      const reqId = this.nextReqId++;
+      const copy = buf.slice();
+      return new Promise<OnnxHandBox[]>((resolve) => {
+        this.inFlight = true;
+        this.pendingWorker.set(reqId, {
+          nowMs,
+          captureMs: nowMs,
+          captureVideoTime: video.currentTime,
+          generation: reqGen,
+          resolveSync: resolve,
+        });
+        this.worker!.postMessage(
+          {
+            type: 'run',
+            reqId,
+            buffer: copy.buffer,
+            width: this.inputW,
+            height: this.inputH,
+            mirror,
+          } satisfies OnnxWorkerRequest,
+          [copy.buffer],
+        );
+      });
+    }
+
+    if (!this.session || !this.ort) return [];
     const t0 = performance.now();
     try {
       const tensor = new this.ort.Tensor('float32', buf, [1, 3, this.inputH, this.inputW]);
       const results = await this.session.run({ [this.inputName]: tensor });
+      if (this.disposed || reqGen !== this.generation) return [];
       const data = results[this.outputName]?.data;
       const boxes =
         data instanceof Float32Array
@@ -585,6 +770,7 @@ export class OnnxHandDetector {
   }
 
   reset(): void {
+    this.generation += 1;
     this.latestBoxes = [];
     this.latestHeadFaceBoxes = [];
     this.latestHasPerson = false;
@@ -598,6 +784,16 @@ export class OnnxHandDetector {
     this.disposed = true;
     this.ready = false;
     this.reset();
+    for (const meta of this.pendingWorker.values()) {
+      meta.resolveSync?.([]);
+    }
+    this.pendingWorker.clear();
+    if (this.worker) {
+      this.worker.postMessage({ type: 'dispose' } satisfies OnnxWorkerRequest);
+      this.worker.terminate();
+      this.worker = null;
+      this.useWorker = false;
+    }
     if (this.session) {
       void this.session.release().catch(() => {});
       this.session = null;

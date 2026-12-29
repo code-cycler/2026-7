@@ -1146,6 +1146,9 @@ class SixSevenApp {
 
     try {
       this.releaseVideoSource();
+      this.vision.resetTrackingState(true);
+      this.renderer.resetStickers();
+      this.resetDebugStats();
       if (this.savedMirrorBeforeVideo !== null) {
         this.settings.mirror = this.savedMirrorBeforeVideo;
         this.savedMirrorBeforeVideo = null;
@@ -1207,6 +1210,9 @@ class SixSevenApp {
     this.startError.classList.remove('visible');
     try {
       this.releaseVideoSource();
+      this.vision.resetTrackingState(true);
+      this.renderer.resetStickers();
+      this.resetDebugStats();
       const url = URL.createObjectURL(file);
       this.importedVideoUrl = url;
 
