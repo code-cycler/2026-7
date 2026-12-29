@@ -569,8 +569,12 @@ class SixSevenApp {
             ? t.framingHandsOnly
             : '';
     const prefix = framingTag ? `${framingTag} · ` : '';
-    if (frame.persons.length > 0) {
-      return `${prefix}${t.visionTrackingPeople(frame.persons.length, frame.hands.length)}`;
+    const effectivePeople =
+      frame.persons.length > 0
+        ? Math.max(frame.persons.length, Math.ceil(frame.hands.length / 2))
+        : Math.ceil(frame.hands.length / 2);
+    if (effectivePeople > 0) {
+      return `${prefix}${t.visionTrackingPeople(effectivePeople, frame.hands.length)}`;
     }
     if (frame.hands.length > 0) {
       return `${prefix}${t.visionTrackingHands(frame.hands.length)}`;

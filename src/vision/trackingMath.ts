@@ -127,6 +127,38 @@ export function isOutlierJump(prev: Point2D, next: Point2D, dtSec: number, maxSp
 }
 
 /**
+ * 多人「按横坐标配对」兜底分配（专治多人场景下 PoseLandmarker 漏检人导致 HandLandmarker 检出的 6 只真手被误砍）：
+ * - 先对同位置重叠副本做 NMS 去重（距离 < minOverlap）
+ * - 再按屏幕 X 坐标从左到右排序，每相邻两只手配成一对（左=6, 右=7，标号 P1, P2, P3...）
+ */
+export function groupHandsByHorizontalPairs(
+  hands: HandState[],
+  mappingMode: MappingMode,
+  yearIsLeft: boolean,
+  minOverlap = 0.055,
+): HandState[] {
+  if (hands.length === 0) return [];
+  // 先按置信度降序剔除真正重叠在同一只手上的副本
+  const deduped = dedupeHandsSpatial(hands, minOverlap, false);
+  // 再按横坐标从左到右排列
+  deduped.sort((a, b) => a.anchor.x - b.anchor.x);
+
+  return deduped.map((h, idx) => {
+    const pairIdx = Math.floor(idx / 2);
+    const isLeftInPair = idx % 2 === 0;
+    const slotSide: 'Left' | 'Right' = isLeftInPair ? 'Left' : 'Right';
+    const label = screenSideToLabel(isLeftInPair, mappingMode, yearIsLeft);
+    return {
+      ...h,
+      id: `g${pairIdx}-${slotSide}`,
+      personIndex: pairIdx,
+      anatomicalSide: slotSide,
+      label,
+    };
+  });
+}
+
+/**
  * 空间非极大值抑制（Spatial NMS）+ 单人上限锁定：
  * - 按置信度从高到低保留，剔除距离过近的重复副本（防止同一只手叠出多个 6/7）
  * - 当 enforceSinglePair === true（单人模式或画面仅 1 个真实人体）时，

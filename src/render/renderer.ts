@@ -727,8 +727,8 @@ export class SceneRenderer {
 
       if (st.alpha <= 0.03 || st.scale <= 0.05) continue;
 
-      // 多人自动微缩贴纸 + 基于真实视频矩形尺寸计算，并放宽上下限让字号滑块调整立竿见影！
-      const peopleCount = Math.max(1, frame.persons.length);
+      // 多人自动微缩贴纸：同时参考人数与手数（即使 Pose 少认了人但 Hand 认出 6 只手，也自动按 3 人精致排版！）
+      const peopleCount = Math.max(1, frame.persons.length, Math.ceil(frame.hands.length / 2));
       const crowdScale = peopleCount >= 3 ? 0.58 : peopleCount === 2 ? 0.76 : 1.0;
       const refSpan = Math.min(vRect.dw, vRect.dh);
       const baseDigitSize = refSpan * 0.26 * settings.stickerScale * crowdScale;
@@ -1048,8 +1048,9 @@ export class SceneRenderer {
     t: Translations,
     lowFx: boolean,
   ): void {
+    // 得分 / Combo / 评级（动态加宽 HUD 面板，避免 6 位数高分与高连击重叠）
     const isPortrait = height > width;
-    const barW = Math.min(280, width * (isPortrait ? 0.52 : 0.24));
+    const barW = Math.min(316, width * (isPortrait ? 0.62 : 0.28));
     const x = isPortrait ? 16 : 26;
     const y = isPortrait ? height - 150 : height - 122;
 

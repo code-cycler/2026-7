@@ -12,6 +12,7 @@ import {
   clampToVisibleEdge,
   dedupeHandsSpatial,
   detectFramingMode,
+  groupHandsByHorizontalPairs,
   inferSideWithSpatialFallback,
   isOutlierJump,
   isValidHandGeometry,
@@ -344,6 +345,23 @@ test('isValidHandGeometry rejects implausibly tiny or huge false positives', () 
   assert.equal(isValidHandGeometry(makeHandLm(0.01, 0.01)), false);
   // 过大铺满画面的误检
   assert.equal(isValidHandGeometry(makeHandLm(0.45, 0.3)), false);
+});
+
+test('groupHandsByHorizontalPairs preserves all 6 hands in a trio and pairs them left-to-right', () => {
+  const raw6: HandState[] = [
+    { ...makeHand('a', 'Left', '6', 0.5, 0, 100), anchor: { x: 0.78, y: 0.5 }, wrist: { x: 0.78, y: 0.52 }, confidence: 0.8 },
+    { ...makeHand('b', 'Left', '6', 0.5, 0, 100), anchor: { x: 0.18, y: 0.5 }, wrist: { x: 0.18, y: 0.52 }, confidence: 0.82 },
+    { ...makeHand('c', 'Left', '6', 0.5, 0, 100), anchor: { x: 0.45, y: 0.5 }, wrist: { x: 0.45, y: 0.52 }, confidence: 0.75 },
+    { ...makeHand('d', 'Left', '6', 0.5, 0, 100), anchor: { x: 0.68, y: 0.5 }, wrist: { x: 0.68, y: 0.52 }, confidence: 0.79 },
+    { ...makeHand('e', 'Left', '6', 0.5, 0, 100), anchor: { x: 0.28, y: 0.5 }, wrist: { x: 0.28, y: 0.52 }, confidence: 0.88 },
+    { ...makeHand('f', 'Left', '6', 0.5, 0, 100), anchor: { x: 0.55, y: 0.5 }, wrist: { x: 0.55, y: 0.52 }, confidence: 0.84 },
+  ];
+  const paired = groupHandsByHorizontalPairs(raw6, 'near-202-6', true, 0.055);
+  assert.equal(paired.length, 6);
+  assert.deepEqual(
+    paired.map((h) => `${h.personIndex}:${h.label}`),
+    ['0:6', '0:7', '1:6', '1:7', '2:6', '2:7'],
+  );
 });
 
 test('dedupeHandsSpatial eliminates duplicate 6/7 artifacts for a single person', () => {

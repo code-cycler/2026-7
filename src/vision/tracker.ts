@@ -23,6 +23,7 @@ import {
   clampToVisibleEdge,
   dedupeHandsSpatial,
   detectFramingMode,
+  groupHandsByHorizontalPairs,
   isOutlierJump,
   isValidHandGeometry,
   isWristRaisedNormalized,
@@ -626,41 +627,37 @@ export class VisionTracker {
       let personIndex = 0;
       let slotSide: 'Left' | 'Right';
       let person: PersonPose | undefined;
+      let id: string;
 
       if (match) {
         personIndex = match.personIndex;
         person = persons.find((p) => p.personIndex === personIndex);
-        // 严格以屏幕左右为准：远离中线时强制归属屏左 / 屏右，消除乱飞窜边
         const cx =
           person?.leftShoulder && person?.rightShoulder
             ? (person.leftShoulder.x + person.rightShoulder.x) * 0.5
             : person?.nose?.x ?? 0.5;
         slotSide = rawWrist.x < cx ? 'Left' : 'Right';
-        matchedPoseKeys.add(`p${personIndex}-${slotSide}`);
+        id = `p${personIndex}-${slotSide}`;
+        matchedPoseKeys.add(id);
+      } else if (opts.maxPeople === 1) {
+        // 用户显式锁定 1 人：归入主人物的左右槽位，严禁多长 6/7
+        person = persons[0];
+        personIndex = person?.personIndex ?? 0;
+        const cx =
+          person?.leftShoulder && person?.rightShoulder
+            ? (person.leftShoulder.x + person.rightShoulder.x) * 0.5
+            : person?.nose?.x ?? 0.5;
+        slotSide = rawWrist.x < cx ? 'Left' : 'Right';
+        id = `p${personIndex}-${slotSide}`;
       } else {
-        if (persons.length > 0) {
-          let nearest = persons[0].personIndex;
-          let minDx = Infinity;
-          for (const p of persons) {
-            const cx = p.nose?.x ?? p.leftShoulder?.x ?? p.rightShoulder?.x ?? 0.5;
-            const dx = Math.abs(rawWrist.x - cx);
-            if (dx < minDx) {
-              minDx = dx;
-              nearest = p.personIndex;
-            }
-          }
-          personIndex = nearest;
-          person = persons.find((p) => p.personIndex === personIndex);
-        }
-        const cx =
-          person?.leftShoulder && person?.rightShoulder
-            ? (person.leftShoulder.x + person.rightShoulder.x) * 0.5
-            : person?.nose?.x ?? 0.5;
-        slotSide = rawWrist.x < cx ? 'Left' : 'Right';
+        // 多人/不限模式：未被 Pose 匹配到的手掌绝不塞进 persons[0] 被误杀！
+        // 按横向位置分桶（每 0.16 屏宽一个稳定槽），三人 6 只手各归各位互不误删！
+        const bucket = Math.max(0, Math.min(5, Math.floor(rawWrist.x * 6)));
+        personIndex = Math.floor(bucket / 2);
+        slotSide = bucket % 2 === 0 ? 'Left' : 'Right';
+        id = `b${bucket}-${slotSide}`;
       }
 
-      const id = `p${personIndex}-${slotSide}`;
-      // 每人每侧严格只保留 1 只置信度最高的手，彻底杜绝「两个 6 / 两个 7」
       if (usedScreenSlots.has(id)) continue;
       usedScreenSlots.add(id);
 
@@ -868,9 +865,9 @@ export class VisionTracker {
       }
     }
 
-    // 4) 短暂失联「帧差运动质心磁铁追踪 + 阻尼预测延续」（专治高速挥舞残影漏检！）
-    //    支持多人各自围绕自己的躯干中线独立搜索，避免相邻朋友的手互相干扰！
-    const enforceSinglePair = opts.maxPeople === 1 || persons.length <= 1;
+    // 仅当用户显式锁定「1 人」时才强制全局最多 1 对 6/7！
+    // 绝不因 PoseLandmarker 暂时漏检 1 个人就把 HandLandmarker 检出的 6 只真手砍掉！
+    const enforceSinglePair = opts.maxPeople === 1;
     const isMultiScene = persons.length >= 2;
     const seenCoastingKeys = this.reuseCoastingKeys;
     const seenCoastingLabels = this.reuseCoastingLabels;
@@ -958,13 +955,23 @@ export class VisionTracker {
       }
     }
 
-    // 5) 最终全局 Spatial NMS 去重 + 单人硬上限锁（多人模式下自动缩小跨人去重半径，不误删相邻朋友的手！）
-    const nmsMinDist = enforceSinglePair ? 0.13 : 0.11;
-    const finalHands = dedupeHandsSpatial(hands, nmsMinDist, enforceSinglePair);
+    // 5) 最终全局去重：
+    //    - 单人锁定：强 Spatial NMS + 严格最多 1 个 6 / 1 个 7
+    //    - 多人/不限且检测到 >= 3 只手：按横向 X 坐标两两配对（稳稳呈现 [6][7] [6][7] [6][7]，绝不误杀！）
+    const finalHands = enforceSinglePair
+      ? dedupeHandsSpatial(hands, 0.13, true)
+      : hands.length >= 3
+        ? groupHandsByHorizontalPairs(hands, opts.mappingMode, yearIsLeft, 0.055)
+        : dedupeHandsSpatial(hands, 0.1, false);
+
+    const effectivePeople =
+      persons.length > 0
+        ? Math.max(persons.length, Math.ceil(finalHands.length / 2))
+        : Math.ceil(finalHands.length / 2);
 
     this.statusText =
-      persons.length > 0
-        ? `识别中 · ${persons.length} 人 · ${finalHands.length} 只手`
+      effectivePeople > 0
+        ? `识别中 · ${effectivePeople} 人 · ${finalHands.length} 只手`
         : finalHands.length > 0
           ? `识别中 · ${finalHands.length} 只手`
           : '请入镜并举起你的双手';
