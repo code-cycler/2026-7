@@ -32,7 +32,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   showSkeleton: false, // 默认隐藏肢体框架，画面更干净突出 6/7 贴纸
   showTrails: true,
   showRhythmHud: true,
-  maxPeople: 2,
+  maxPeople: 0, // 0 = 不限（自适应多人）
   soundEnabled: false,
   hideUi: false,
   simulateMode: 'auto',
@@ -134,6 +134,7 @@ function createAppMarkup(t: Translations): string {
       <div class="video-pad" id="video-pad">
         <button class="demo-wave-btn" id="btn-video-play" type="button">${t.videoPause}</button>
         <button class="demo-wave-btn" id="btn-video-mute" type="button">${t.videoMute}</button>
+        <button class="demo-wave-btn" id="btn-video-export" type="button">${t.videoExportBtn}</button>
         <button class="demo-wave-btn" id="btn-video-reimport" type="button">${t.btnImportShort}</button>
         <button class="demo-wave-btn" id="btn-video-cam" type="button">${t.demoCamBtn}</button>
       </div>
@@ -211,7 +212,9 @@ function createAppMarkup(t: Translations): string {
               <div class="chip-grid">
                 <button class="chip-btn" data-people="1" type="button">1${t.peopleUnit}</button>
                 <button class="chip-btn" data-people="2" type="button">2${t.peopleUnit}</button>
-                <button class="chip-btn" data-people="3" type="button">3${t.peopleUnit}</button>
+                <button class="chip-btn" data-people="4" type="button">4${t.peopleUnit}</button>
+                <button class="chip-btn" data-people="6" type="button">6${t.peopleUnit}</button>
+                <button class="chip-btn" data-people="0" type="button">${t.peopleUnlimited}</button>
               </div>
             </div>
             <div class="control-row">
@@ -322,6 +325,7 @@ class SixSevenApp {
   private lastTapMs = 0;
   private deferredInstallPrompt: (Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> }) | null = null;
   private resolvedMobileUrl = '';
+  private exportingVideo = false;
   // 性能监控与 DOM 节流状态
   private autoLowFx = false;
   private perfSampleCount = 0;
@@ -428,6 +432,7 @@ class SixSevenApp {
     setText('btn-start-demo', t.btnStartDemo);
     setText('btn-import-dock', t.btnImportShort);
     setText('btn-video-reimport', t.btnImportShort);
+    setText('btn-video-export', this.exportingVideo ? `${t.videoExportingPrefix}...` : t.videoExportBtn);
     setText('btn-video-cam', t.demoCamBtn);
     setText('btn-video-play', this.video && this.video.paused ? t.videoPlay : t.videoPause);
     setText('btn-video-mute', this.video && !this.video.muted ? t.videoUnmute : t.videoMute);
@@ -535,8 +540,8 @@ class SixSevenApp {
     });
 
     this.drawer.querySelectorAll<HTMLButtonElement>('[data-people]').forEach((b) => {
-      const count = b.dataset.people ?? '1';
-      b.textContent = `${count}${t.peopleUnit}`;
+      const count = b.dataset.people ?? '0';
+      b.textContent = count === '0' ? t.peopleUnlimited : `${count}${t.peopleUnit}`;
     });
 
     if (this.mode === 'idle') {
@@ -661,6 +666,25 @@ class SixSevenApp {
       this.video.muted = !this.video.muted;
       const muteBtn = document.getElementById('btn-video-mute');
       if (muteBtn) muteBtn.textContent = this.video.muted ? this.t.videoMute : this.t.videoUnmute;
+    });
+
+    document.getElementById('btn-video-export')?.addEventListener('click', () => {
+      this.toggleExportImportedVideo();
+    });
+
+    this.video.addEventListener('ended', () => {
+      if (this.exportingVideo && this.recorder.isRecording()) {
+        this.recorder.stop();
+        this.exportingVideo = false;
+        this.video.loop = true;
+        void this.video.play().catch(() => {});
+        const exportBtn = document.getElementById('btn-video-export');
+        if (exportBtn) {
+          exportBtn.classList.remove('recording');
+          exportBtn.textContent = this.t.videoExportBtn;
+        }
+        this.showToast(this.t.videoExportDoneToast);
+      }
     });
 
     document.getElementById('btn-video-cam')?.addEventListener('click', () => {
@@ -1178,6 +1202,56 @@ class SixSevenApp {
     backdrop?.classList.add('open');
   }
 
+  private toggleExportImportedVideo(): void {
+    if (this.mode !== 'video') return;
+    if (!CanvasRecorder.isSupported()) {
+      this.showToast(this.t.toastRecUnsupported);
+      return;
+    }
+
+    const exportBtn = document.getElementById('btn-video-export');
+    if (this.exportingVideo && this.recorder.isRecording()) {
+      this.recorder.stop();
+      this.exportingVideo = false;
+      this.video.loop = true;
+      if (exportBtn) {
+        exportBtn.classList.remove('recording');
+        exportBtn.textContent = this.t.videoExportBtn;
+      }
+      this.showToast(this.t.videoExportDoneToast);
+      return;
+    }
+
+    // 从头播放一遍（保留原视频声音）并自动导出特效成片
+    this.exportingVideo = true;
+    this.video.loop = false;
+    this.video.currentTime = 0;
+    const ok = this.recorder.start(
+      this.canvas,
+      () => {
+        this.exportingVideo = false;
+        this.video.loop = true;
+        if (exportBtn) {
+          exportBtn.classList.remove('recording');
+          exportBtn.textContent = this.t.videoExportBtn;
+        }
+      },
+      this.video,
+      '67-2027-export',
+    );
+    if (ok) {
+      void this.video.play().catch(() => {});
+      if (exportBtn) {
+        exportBtn.classList.add('recording');
+        exportBtn.textContent = `${this.t.videoExportingPrefix} 0%`;
+      }
+      this.showToast(this.t.videoExportStartedToast);
+    } else {
+      this.exportingVideo = false;
+      this.video.loop = true;
+    }
+  }
+
   private toggleHideUi(hide: boolean): void {
     this.settings.hideUi = hide;
     this.stage.classList.toggle('ui-hidden', hide);
@@ -1496,6 +1570,13 @@ class SixSevenApp {
 
     // DOM 节流更新：状态文字仅在变化时写 DOM，FPS 每 250ms 刷新一次，消除每帧重排
     if (this.mode !== 'idle') {
+      if (this.exportingVideo && this.video.duration > 0) {
+        const exportBtn = document.getElementById('btn-video-export');
+        if (exportBtn) {
+          const pct = Math.min(99, Math.round((this.video.currentTime / this.video.duration) * 100));
+          exportBtn.textContent = `${this.t.videoExportingPrefix} ${pct}%`;
+        }
+      }
       const nextStatus = this.localizeStatus(frame);
       if (nextStatus !== this.lastStatusText) {
         this.lastStatusText = nextStatus;

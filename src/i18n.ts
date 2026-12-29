@@ -88,6 +88,11 @@ export interface Translations {
   posRight: string;
   maxPeople: string;
   peopleUnit: string;
+  peopleUnlimited: string;
+  videoExportBtn: string;
+  videoExportingPrefix: string;
+  videoExportStartedToast: string;
+  videoExportDoneToast: string;
   optMirror: string;
   optSkeleton: string;
   optTrails: string;
@@ -229,6 +234,11 @@ const ZH: Translations = {
   posRight: '右中',
   maxPeople: '多人同框人数',
   peopleUnit: '人',
+  peopleUnlimited: '不限',
+  videoExportBtn: '导出成片',
+  videoExportingPrefix: '导出',
+  videoExportStartedToast: '正在从头播放并导出带特效视频（保留原声）...',
+  videoExportDoneToast: '特效成片已导出下载！',
   optMirror: '画面镜像翻转',
   optSkeleton: '荧光骨架与手部线框',
   optTrails: '手部霓虹拖尾',
@@ -245,7 +255,8 @@ const ZH: Translations = {
   toastRecUnsupported: '当前浏览器不支持 Canvas 录屏，请使用抓拍',
   toastRecSaved: '视频已保存下载！',
   toastRecStarted: '开始录制短视频...',
-  toastSwitchPeople: (count) => `正在切换识别人数上限为 ${count} 人...`,
+  toastSwitchPeople: (count) =>
+    count <= 0 ? '已切换为不限人数（自适应多人）...' : `正在切换识别人数上限为 ${count} 人...`,
   toastMapLeft6: '已切换：左手 6 / 右手 7',
   toastMapLeft7: '已切换：左手 7 / 右手 6',
   toastScoreCleared: '本局得分已清零',
@@ -388,6 +399,11 @@ const EN: Translations = {
   posRight: 'Right Mid',
   maxPeople: 'Max People',
   peopleUnit: 'P',
+  peopleUnlimited: 'Auto',
+  videoExportBtn: 'Export',
+  videoExportingPrefix: 'Export',
+  videoExportStartedToast: 'Exporting video with effects & audio from start...',
+  videoExportDoneToast: 'Exported video downloaded!',
   optMirror: 'Mirror Camera',
   optSkeleton: 'Neon Skeleton & Hands',
   optTrails: 'Hand Motion Trails',
@@ -404,7 +420,10 @@ const EN: Translations = {
   toastRecUnsupported: 'Canvas recording unsupported here; use Photo instead',
   toastRecSaved: 'Video saved & downloaded!',
   toastRecStarted: 'Recording video clip...',
-  toastSwitchPeople: (count) => `Switching tracker limit to ${count} ${count > 1 ? 'people' : 'person'}...`,
+  toastSwitchPeople: (count) =>
+    count <= 0
+      ? 'Switched to unlimited adaptive people...'
+      : `Switching tracker limit to ${count} ${count > 1 ? 'people' : 'person'}...`,
   toastMapLeft6: 'Mapped: Left 6 / Right 7',
   toastMapLeft7: 'Mapped: Left 7 / Right 6',
   toastScoreCleared: 'Score reset to 0',

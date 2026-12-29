@@ -30,10 +30,17 @@ export class CanvasRecorder {
     return typeof MediaRecorder !== 'undefined' && typeof HTMLCanvasElement.prototype.captureStream === 'function';
   }
 
-  start(canvas: HTMLCanvasElement, onStopped?: (blobUrl: string, ext: string) => void): boolean {
+  start(
+    canvas: HTMLCanvasElement,
+    onStopped?: (blobUrl: string, ext: string) => void,
+    audioSourceVideo?: HTMLVideoElement | null,
+    filenamePrefix = '67-2027',
+  ): boolean {
     if (!CanvasRecorder.isSupported() || this.isRecording()) return false;
 
     const candidates = [
+      'video/webm;codecs=vp9,opus',
+      'video/webm;codecs=vp8,opus',
       'video/webm;codecs=vp9',
       'video/webm;codecs=vp8',
       'video/webm',
@@ -43,6 +50,25 @@ export class CanvasRecorder {
     this.chunks = [];
 
     const stream = canvas.captureStream(30);
+
+    // 若传入了本地导入视频且浏览器支持 captureStream，则将原视频音轨混流进导出成片
+    if (audioSourceVideo) {
+      try {
+        const vWithCapture = audioSourceVideo as HTMLVideoElement & {
+          captureStream?: () => MediaStream;
+          mozCaptureStream?: () => MediaStream;
+        };
+        const vStream = vWithCapture.captureStream?.() ?? vWithCapture.mozCaptureStream?.();
+        if (vStream) {
+          for (const track of vStream.getAudioTracks()) {
+            stream.addTrack(track);
+          }
+        }
+      } catch {
+        // 跨域或特定浏览器不支持音轨提取时自动回退纯画面导出
+      }
+    }
+
     const options = this.mimeType ? { mimeType: this.mimeType } : undefined;
     const rec = new MediaRecorder(stream, options);
 
@@ -60,7 +86,7 @@ export class CanvasRecorder {
       const a = document.createElement('a');
       const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
       a.href = url;
-      a.download = `67-2027-${ts}.${ext}`;
+      a.download = `${filenamePrefix}-${ts}.${ext}`;
       document.body.appendChild(a);
       a.click();
       a.remove();

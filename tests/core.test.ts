@@ -8,6 +8,7 @@ import {
   OneEuroFilter1D,
   SideVoter,
   assignStablePersonIds,
+  dedupeHandsSpatial,
   detectFramingMode,
   inferSideWithSpatialFallback,
   isOutlierJump,
@@ -341,6 +342,23 @@ test('isValidHandGeometry rejects implausibly tiny or huge false positives', () 
   assert.equal(isValidHandGeometry(makeHandLm(0.01, 0.01)), false);
   // 过大铺满画面的误检
   assert.equal(isValidHandGeometry(makeHandLm(0.45, 0.3)), false);
+});
+
+test('dedupeHandsSpatial eliminates duplicate 6/7 artifacts for a single person', () => {
+  const h6High: HandState = { ...makeHand('p0-Left', 'Left', '6', 0.4, 0, 100), anchor: { x: 0.25, y: 0.4 }, confidence: 0.9 };
+  const h6Dup: HandState = { ...makeHand('p1-Left', 'Left', '6', 0.42, 0, 100), anchor: { x: 0.28, y: 0.42 }, confidence: 0.55 };
+  const h6Far: HandState = { ...makeHand('p2-Left', 'Left', '6', 0.7, 0, 100), anchor: { x: 0.65, y: 0.7 }, confidence: 0.4 };
+  const h7High: HandState = { ...makeHand('p0-Right', 'Right', '7', 0.45, 0, 100), anchor: { x: 0.75, y: 0.45 }, confidence: 0.88 };
+
+  // 单人强锁：只保留置信度最高的一个 6 和一个 7
+  const singleResult = dedupeHandsSpatial([h6High, h6Dup, h6Far, h7High], 0.14, true);
+  assert.equal(singleResult.length, 2);
+  assert.equal(singleResult.filter((h) => h.label === '6').length, 1);
+  assert.equal(singleResult.filter((h) => h.label === '7').length, 1);
+
+  // 多人模式：剔除重叠副本 h6Dup，保留距离足够远的 h6Far
+  const multiResult = dedupeHandsSpatial([h6High, h6Dup, h6Far, h7High], 0.14, false);
+  assert.equal(multiResult.length, 3);
 });
 
 test('isOutlierJump and predictPointWithDamping prevent flying 6/7 artifacts', () => {

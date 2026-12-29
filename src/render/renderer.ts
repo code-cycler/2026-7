@@ -580,10 +580,11 @@ export class SceneRenderer {
     lowFx: boolean,
   ): void {
     const activeIds = new Set<string>();
-    // 高响应平滑系数：挥手时贴纸紧咬手掌心、大幅度减少滞后感
-    const posSmoothRate = 1 - Math.exp(-34 * dt);
-    const angleSmoothRate = 1 - Math.exp(-28 * dt);
-    const scaleSmoothRate = 1 - Math.exp(-24 * dt);
+    // 速度自适应跟手系数：慢动顺滑防抖，高速挥舞近乎瞬时零滞后吸附
+    const basePosRate = 34 + Math.min(36, intensity * 36);
+    const posSmoothRate = 1 - Math.exp(-basePosRate * dt);
+    const angleSmoothRate = 1 - Math.exp(-32 * dt);
+    const scaleSmoothRate = 1 - Math.exp(-28 * dt);
 
     for (const h of frame.hands) {
       activeIds.add(h.id);

@@ -14,11 +14,13 @@ import type {
   Point2D,
   TrackingFrame,
 } from '../types.ts';
+import { MotionTracker } from './motionTracker.ts';
 import {
   OneEuroFilter1D,
   OneEuroFilter2D,
   SideVoter,
   assignStablePersonIds,
+  dedupeHandsSpatial,
   detectFramingMode,
   isOutlierJump,
   isValidHandGeometry,
@@ -37,9 +39,11 @@ const POSE_MODEL_URL =
 const HAND_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
-// 平衡拒识与抗模糊：提高姿态/初次检测门槛减少假手，保持追踪门槛与合理延续窗口跟住快挥
-const MIN_POSE_VISIBILITY = 0.28;
-const COASTING_MAX_MS = 165;
+// 平衡拒识与抗模糊：提高姿态/初次检测门槛减少假手，配合帧差运动质心追踪解决高速残影
+const MIN_POSE_VISIBILITY = 0.3;
+const COASTING_MAX_MS = 220;
+const UNLIMITED_MAX_POSES = 8;
+const UNLIMITED_MAX_HANDS = 16;
 
 interface PrevHandRecord {
   wrist: Point2D;
@@ -112,10 +116,11 @@ export class VisionTracker {
   private ready = false;
   private loading = false;
   private statusText = '等待启动摄像头与视觉模型';
-  private maxPeople = 2;
+  private maxPeople = 0; // 0 代表不限（自适应多人）
   private prevHands = new Map<string, PrevHandRecord>();
   private trackedPersons: TrackedPersonCenter[] = [];
   private nextPersonIdRef = { value: 0 };
+  private motion = new MotionTracker();
   private lastFraming: DetectedFraming = 'standing';
   private framingStableCount = 0;
   private pendingFraming: DetectedFraming = 'standing';
@@ -139,7 +144,7 @@ export class VisionTracker {
   }
 
   async init(
-    maxPeople = 2,
+    maxPeople = 0,
     onProgress?: (msg: string) => void,
     labels: VisionStatusLabels = DEFAULT_VISION_LABELS,
   ): Promise<void> {
@@ -147,7 +152,10 @@ export class VisionTracker {
     if (this.ready && this.maxPeople === maxPeople) return;
 
     this.loading = true;
-    this.maxPeople = Math.max(1, Math.min(3, Math.round(maxPeople)));
+    // 0 表示「不限（自动多人）」：向 MediaPipe 申请高容量（8人/16手），由 Spatial NMS 精确控场防假手
+    this.maxPeople = maxPeople <= 0 ? 0 : Math.max(1, Math.min(10, Math.round(maxPeople)));
+    const modelMaxPoses = this.maxPeople === 0 ? UNLIMITED_MAX_POSES : this.maxPeople;
+    const modelMaxHands = this.maxPeople === 0 ? UNLIMITED_MAX_HANDS : this.maxPeople * 2;
     const report = (msg: string) => {
       this.statusText = msg;
       onProgress?.(msg);
@@ -160,10 +168,10 @@ export class VisionTracker {
 
       // 优先尝试 GPU 加速，不支持或创建失败时自动回退到 CPU
       report(labels.loadingPose);
-      this.poseLandmarker = await this.createPoseLandmarker(vision, this.maxPeople);
+      this.poseLandmarker = await this.createPoseLandmarker(vision, modelMaxPoses);
 
       report(labels.loadingHand);
-      this.handLandmarker = await this.createHandLandmarker(vision, this.maxPeople * 2);
+      this.handLandmarker = await this.createHandLandmarker(vision, modelMaxHands);
 
       this.ready = true;
       report(labels.ready);
@@ -240,7 +248,11 @@ export class VisionTracker {
       };
     }
 
-    // 渲染中间帧（两次模型推理之间）：用带阻尼恒速前向预测（<=32ms），让 6/7 提前紧咬手部动作！
+    // 每帧更新超轻量低分辨率帧差图（<0.3ms），供高速挥舞残影磁铁吸附
+    this.motion.update(video, opts.mirror);
+
+    // 渲染中间帧（两次模型推理之间）：
+    // 先用帧差运动质心校正高速挥舞的手（若能量强），否则用带阻尼前向预测（<=32ms）
     const minInterval = opts.minDetectIntervalMs ?? 32;
     if (
       this.lastFrame &&
@@ -248,11 +260,32 @@ export class VisionTracker {
     ) {
       const leadSec = Math.min(0.032, Math.max(0, (nowMs - this.lastDetectMs) / 1000));
       if (leadSec > 0.002 && this.lastFrame.hands.length > 0) {
-        const predictedHands = this.lastFrame.hands.map((h) => ({
-          ...h,
-          anchor: predictPointWithDamping(h.anchor, h.vx ?? 0, h.vy, leadSec, 12),
-          wrist: predictPointWithDamping(h.wrist, h.vx ?? 0, h.vy, leadSec, 12),
-        }));
+        const predictedHands = this.lastFrame.hands.map((h) => {
+          const predAnchor = predictPointWithDamping(h.anchor, h.vx ?? 0, h.vy, leadSec, 10);
+          const predWrist = predictPointWithDamping(h.wrist, h.vx ?? 0, h.vy, leadSec, 10);
+          // 高速挥舞时优先吸向真实帧差运动像素质心（彻底解决残影跟丢！）
+          if (Math.abs(h.vy) > 0.65) {
+            const isLeftSlot = h.anatomicalSide === 'Left';
+            const minX = isLeftSlot ? 0 : 0.48;
+            const maxX = isLeftSlot ? 0.52 : 1;
+            const mc = this.motion.findMotionCentroid(predAnchor, 0.2, 0.28, minX, maxX);
+            if (mc && mc.energy > 0.16) {
+              const blend = Math.min(0.75, 0.35 + mc.energy * 0.45);
+              return {
+                ...h,
+                anchor: {
+                  x: predAnchor.x + (mc.point.x - predAnchor.x) * blend,
+                  y: predAnchor.y + (mc.point.y - predAnchor.y) * blend,
+                },
+                wrist: {
+                  x: predWrist.x + (mc.point.x - predWrist.x) * blend,
+                  y: predWrist.y + (mc.point.y - predWrist.y) * blend,
+                },
+              };
+            }
+          }
+          return { ...h, anchor: predAnchor, wrist: predWrist };
+        });
         return {
           ...this.lastFrame,
           hands: predictedHands,
@@ -287,9 +320,30 @@ export class VisionTracker {
       };
     }
 
-    // 1) 解析人体姿态并过滤低 visibility 幽灵手腕 + 分配稳定多人 ID（避免 P1/P2 互换串人）
-    const rawPoses = poseResult.landmarks ?? [];
-    const centers: Point2D[] = rawPoses.map((lmList) => {
+    // 1) 解析人体姿态 + 过滤背景幽灵假人（必须有清晰双肩且肩宽合理）
+    const rawPoses = (poseResult.landmarks ?? []).filter((lmList) => {
+      const ls = lmList[11];
+      const rs = lmList[12];
+      if (!ls || !rs) return false;
+      const lsVis = typeof ls.visibility === 'number' ? ls.visibility : 1;
+      const rsVis = typeof rs.visibility === 'number' ? rs.visibility : 1;
+      if (lsVis < 0.35 && rsVis < 0.35) return false;
+      const sw = Math.hypot(ls.x - rs.x, ls.y - rs.y);
+      return sw >= 0.06 && sw <= 0.95;
+    });
+    // 若用户显式限定 1 人模式，只保留肩宽最大（离镜头最近的主角）那 1 人
+    const filteredPoses =
+      opts.maxPeople === 1 && rawPoses.length > 1
+        ? [
+            [...rawPoses].sort((a, b) => {
+              const swA = Math.hypot(a[11].x - a[12].x, a[11].y - a[12].y);
+              const swB = Math.hypot(b[11].x - b[12].x, b[11].y - b[12].y);
+              return swB - swA;
+            })[0],
+          ]
+        : rawPoses;
+
+    const centers: Point2D[] = filteredPoses.map((lmList) => {
       const ls = lmList[11];
       const rs = lmList[12];
       const nose = lmList[0];
@@ -311,7 +365,7 @@ export class VisionTracker {
     );
     this.trackedPersons = updatedTracked;
 
-    const persons: PersonPose[] = rawPoses.map((lmList, idx) => {
+    const persons: PersonPose[] = filteredPoses.map((lmList, idx) => {
       const pts = lmList.map((lm) => mapPoint(lm, opts.mirror));
       const leftShoulder = isVisible(lmList[11], 0.24) ? pts[11] : undefined;
       const rightShoulder = isVisible(lmList[12], 0.24) ? pts[12] : undefined;
@@ -337,7 +391,7 @@ export class VisionTracker {
       activeFraming = opts.framingMode;
       this.lastFraming = activeFraming;
     } else {
-      const firstRaw = rawPoses[0];
+      const firstRaw = filteredPoses[0];
       // PoseLandmarker 对裁出底边的髋部仍可能猜测中等 visibility，需同时校验 y <= 0.94 真的入镜
       const isHipInFrame = (lm: NormalizedLandmark | undefined) =>
         Boolean(lm && isVisible(lm, 0.55) && lm.y <= 0.94);
@@ -676,46 +730,81 @@ export class VisionTracker {
       }
     }
 
-    // 4) 短暂失联阻尼预测延续（Occlusion Coasting <= 165ms）：
-    //    高速挥舞模糊漏检 1–4 帧时，按阻尼恒速平滑外推，绝不飞出屏幕或闪烁
+    // 4) 短暂失联「帧差运动质心磁铁追踪 + 阻尼预测延续」（专治高速挥舞残影漏检！）
+    //    仅在单人或已确认真实手掌失联 <= 220ms 时触发，先用真实运动像素质心定位！
+    const enforceSinglePair = opts.maxPeople === 1 || persons.length <= 1;
+    const seenCoastingLabels = new Set<HandLabel>(hands.map((h) => h.label));
     for (const [k, rec] of this.prevHands.entries()) {
       if (activeHandIds.has(k)) continue;
       const ageMs = nowMs - rec.lastSeenMs;
       if (ageMs <= COASTING_MAX_MS && rec.raised && rec.seenStreak >= 2) {
+        const lbl = sideToLabel(rec.slotSide, opts.mappingMode, yearIsLeft);
+        if (enforceSinglePair && seenCoastingLabels.has(lbl)) continue;
+
         const dtCoast = ageMs / 1000;
-        const decay = Math.max(0.18, 1 - ageMs / COASTING_MAX_MS);
-        const predAnchor = predictPointWithDamping(rec.anchor, rec.vx, rec.vy, dtCoast, 11);
-        const predWrist = predictPointWithDamping(rec.wrist, rec.vx, rec.vy, dtCoast, 11);
+        const decay = Math.max(0.22, 1 - ageMs / COASTING_MAX_MS);
+        let predAnchor = predictPointWithDamping(rec.anchor, rec.vx, rec.vy, dtCoast, 9);
+        let predWrist = predictPointWithDamping(rec.wrist, rec.vx, rec.vy, dtCoast, 9);
+        let predVx = rec.vx * decay;
+        let predVy = rec.vy * decay;
+
+        // 帧差运动能量磁铁吸附：手挥到糊成残影时，像素帧差信号反而是最强的！
+        const centerX =
+          persons[0]?.leftShoulder && persons[0]?.rightShoulder
+            ? (persons[0].leftShoulder.x + persons[0].rightShoulder.x) * 0.5
+            : 0.5;
+        const isLeftSlot = rec.slotSide === 'Left';
+        const minX = enforceSinglePair ? (isLeftSlot ? 0 : centerX - 0.03) : Math.max(0, rec.anchor.x - 0.22);
+        const maxX = enforceSinglePair ? (isLeftSlot ? centerX + 0.03 : 1) : Math.min(1, rec.anchor.x + 0.22);
+        const mc = this.motion.findMotionCentroid(predAnchor, 0.24, 0.34, minX, maxX);
+        if (mc && mc.energy > 0.14) {
+          const pull = Math.min(0.88, 0.48 + mc.energy * 0.42);
+          const nextX = predAnchor.x + (mc.point.x - predAnchor.x) * pull;
+          const nextY = predAnchor.y + (mc.point.y - predAnchor.y) * pull;
+          predVx = Math.max(-4.5, Math.min(4.5, (nextX - rec.anchor.x) / Math.max(0.016, dtCoast)));
+          predVy = Math.max(-5.5, Math.min(5.5, (nextY - rec.anchor.y) / Math.max(0.016, dtCoast)));
+          predAnchor = { x: nextX, y: nextY };
+          predWrist = { x: nextX, y: nextY };
+          rec.anchor = predAnchor;
+          rec.wrist = predWrist;
+          rec.vx = predVx;
+          rec.vy = predVy;
+        }
+
+        seenCoastingLabels.add(lbl);
         hands.push({
           id: k,
           personIndex: rec.personIndex,
           anatomicalSide: rec.slotSide,
-          label: sideToLabel(rec.slotSide, opts.mappingMode, yearIsLeft),
+          label: lbl,
           anchor: predAnchor,
           wrist: predWrist,
           angle: rec.angle,
           raised: true,
-          confidence: 0.35 * decay,
-          vx: rec.vx * decay,
-          vy: rec.vy * decay,
+          confidence: mc && mc.energy > 0.18 ? 0.58 : 0.36 * decay,
+          vx: predVx,
+          vy: predVy,
           timestamp: nowMs,
         });
-      } else if (ageMs > 1000) {
+      } else if (ageMs > 900) {
         this.prevHands.delete(k);
       }
     }
 
+    // 5) 最终全局 Spatial NMS 去重 + 单人硬上限锁（根治「一个人两只手出现多个 6/7」！）
+    const finalHands = dedupeHandsSpatial(hands, 0.14, enforceSinglePair);
+
     this.statusText =
       persons.length > 0
-        ? `识别中 · ${persons.length} 人 · ${hands.length} 只手`
-        : hands.length > 0
-          ? `识别中 · ${hands.length} 只手`
+        ? `识别中 · ${persons.length} 人 · ${finalHands.length} 只手`
+        : finalHands.length > 0
+          ? `识别中 · ${finalHands.length} 只手`
           : '请入镜并举起你的双手';
 
     const frame: TrackingFrame = {
       source: 'camera',
       persons,
-      hands,
+      hands: finalHands,
       timestamp: nowMs,
       fps: this.smoothFps,
       status: this.statusText,
@@ -778,6 +867,7 @@ export class VisionTracker {
     this.prevHands.clear();
     this.trackedPersons = [];
     this.nextPersonIdRef.value = 0;
+    this.motion.reset();
     this.lastFrame = null;
     this.lastVideoTime = -1;
   }

@@ -1,4 +1,4 @@
-import type { DetectedFraming, HandLabel, MappingMode, PersonPose, Point2D } from '../types.ts';
+import type { DetectedFraming, HandLabel, HandState, MappingMode, PersonPose, Point2D } from '../types.ts';
 
 /**
  * 速度自适应低通滤波器（One-Euro Filter）
@@ -113,6 +113,46 @@ export function isOutlierJump(prev: Point2D, next: Point2D, dtSec: number, maxSp
   const safeDt = Math.max(0.016, Math.min(0.18, dtSec));
   const maxAllowedDist = Math.max(0.16, Math.min(0.36, maxSpeed * safeDt + 0.08));
   return pointDist(prev, next) > maxAllowedDist;
+}
+
+/**
+ * 空间非极大值抑制（Spatial NMS）+ 单人上限锁定：
+ * - 按置信度从高到低保留，剔除距离过近的重复副本（防止同一只手叠出多个 6/7）
+ * - 当 enforceSinglePair === true（单人模式或画面仅 1 个真实人体）时，
+ *   严格保证全局最多 1 个 '6' 和 1 个 '7'！
+ */
+export function dedupeHandsSpatial(
+  hands: HandState[],
+  minDist = 0.14,
+  enforceSinglePair = false,
+): HandState[] {
+  if (hands.length <= 1) return hands;
+  const sorted = [...hands].sort((a, b) => {
+    // 优先保留置信度高、且有精密 21 点手掌关键点的检测
+    const scoreA = a.confidence + (a.landmarks ? 0.25 : 0) + (a.raised ? 0.1 : 0);
+    const scoreB = b.confidence + (b.landmarks ? 0.25 : 0) + (b.raised ? 0.1 : 0);
+    return scoreB - scoreA;
+  });
+
+  const kept: HandState[] = [];
+  const usedLabelsSingle = new Set<HandLabel>();
+
+  for (const h of sorted) {
+    if (enforceSinglePair && usedLabelsSingle.has(h.label)) {
+      continue;
+    }
+    let tooClose = false;
+    for (const k of kept) {
+      if (pointDist(h.anchor, k.anchor) < minDist || pointDist(h.wrist, k.wrist) < minDist * 0.85) {
+        tooClose = true;
+        break;
+      }
+    }
+    if (tooClose) continue;
+    kept.push(h);
+    if (enforceSinglePair) usedLabelsSingle.add(h.label);
+  }
+  return kept;
 }
 
 /**
