@@ -15,39 +15,45 @@ import type {
   TrackingFrame,
 } from '../types.ts';
 import {
-  applyLowLightSharpenRGBA,
-  buildGammaLut,
-  computeLowLightProfile,
+  applyRoiEdgeSharpenRGBA,
   computeRoiCropBox,
   mapRoiPointToNormalized,
 } from './lowLightEnhance.ts';
 import { MotionTracker } from './motionTracker.ts';
 import { OnnxHandDetector, type OnnxHandBox } from './onnxHandDetector.ts';
+import { SkinColorModel } from './skinModel.ts';
 import {
   HandKalman2D,
   OneEuroFilter1D,
   OneEuroFilter2D,
   SideVoter,
+  StaticClutterSuppressor,
   applyLowSpeedDeadzone,
   assignStablePersonIds,
   associateHandsToCorridors,
   associateHandsWithoutPose,
+  canPassFaceGate,
   clampToVisibleEdge,
   computeHandLandmarkAnchor,
   computeOnnxBoxAnchor,
   computePersonCorridors,
+  computePoseFaceBox,
   computePosePalmAnchor,
   dedupeHandsSpatial,
   dedupeRawHandCandidates,
   detectFramingMode,
   isActiveForegroundPerson,
   isOutlierJump,
+  isPointInFaceExclusionZone,
   isValidHandGeometry,
+  isValidOnnxHandBox,
   isWristRaisedNormalized,
   pointDist,
   predictPointWithDamping,
   screenSideToLabel,
+  shouldAllowOnnxBoxWithoutPerson,
   synthesizeVirtualPersonsFromUnmatchedHands,
+  type FaceExclusionBox,
   type HandDetectionCandidate,
   type PersonCorridor,
   type SlotTrackSnapshot,
@@ -64,9 +70,9 @@ const HAND_MODEL_URL =
 
 // 平衡拒识、暗光运动模糊、全向手、单人连贯性、三人 6 手零串联与流畅度
 const MIN_POSE_VISIBILITY = 0.2;
-const COASTING_MAX_MS = 320;
-const EDGE_COASTING_MAX_MS = 420; // 手刚甩出画框边缘时给予更长平滑保持窗口，不突然消失
-const MOTION_ASSIST_COASTING_MAX_MS = 600; // 单人暗光大动作持续命中前缘帧差时的最长无缝接力窗口
+const COASTING_MAX_MS = 180;
+const EDGE_COASTING_MAX_MS = 240; // 手刚甩出画框边缘时短时平滑保持，不长时间悬空幽灵
+const MOTION_ASSIST_COASTING_MAX_MS = 360; // 仅高速运动模糊时接力（speed >= 0.75）
 const UNLIMITED_MAX_POSES = 5;
 const UNLIMITED_MAX_HANDS = 10;
 const INFER_DIM_SINGLE_FAST = 384; // 实时帧耗过高时回退尺寸
@@ -83,6 +89,8 @@ interface PrevHandRecord {
   lastMotionHitMs: number;
   seenStreak: number;
   outlierStreak: number;
+  everLockedOutsideFace: boolean;
+  faceDwellMs: number;
   raised: boolean;
   label: HandLabel;
   slotSide: 'Left' | 'Right';
@@ -119,6 +127,14 @@ export interface TrackerOptions {
   forceInfer?: boolean;
   /** 离线分析固定步长（秒），避免 seek 耗时导致手速 vy 被拉扁 */
   forcedDtSec?: number;
+  /** 设备自适应推理输入边长上限（桌面 416 / 手机 320） */
+  inferMaxDim?: number;
+  /** 是否启用后台 ONNX 全向手检测（手机省电模式可关闭） */
+  enableOnnx?: boolean;
+  /** ONNX 异步检测最小间隔（毫秒） */
+  onnxIntervalMs?: number;
+  /** 是否启用单人局部 ROI 放大补检（手机省电模式可关闭） */
+  enableRoiRescue?: boolean;
 }
 
 function mapPoint(pt: NormalizedLandmark, mirror: boolean): Point2D {
@@ -178,10 +194,17 @@ export class VisionTracker {
   private roiRescueHits = 0;
   private posePalmHits = 0;
   private onnxHandHits = 0;
+  private faceRejectedCount = 0;
+  private skinRejectedCount = 0;
+  private clutterRejectedCount = 0;
   private roiTurnToggle = 0;
   private adaptiveIntervalBoostMs = 0;
   private smoothFps = 0;
   private onnx = new OnnxHandDetector();
+  private skinModel = new SkinColorModel();
+  private clutterSuppressor = new StaticClutterSuppressor();
+  private cachedFaceRegions: FaceExclusionBox[] = [];
+  private cachedFaceRegionsMs = -1;
 
   // 复用临时集合，消除每帧 GC 分配开销
   private reusePrevTracks = new Map<string, SlotTrackSnapshot>();
@@ -211,7 +234,14 @@ export class VisionTracker {
       this.roiRescueHits = 0;
       this.posePalmHits = 0;
       this.onnxHandHits = 0;
+      this.faceRejectedCount = 0;
+      this.skinRejectedCount = 0;
+      this.clutterRejectedCount = 0;
     }
+    this.skinModel.reset();
+    this.clutterSuppressor.reset();
+    this.cachedFaceRegions = [];
+    this.cachedFaceRegionsMs = -1;
     this.onnx.reset();
     this.motion.reset();
   }
@@ -220,6 +250,10 @@ export class VisionTracker {
     roiRescueHits: number;
     posePalmHits: number;
     onnxHandHits: number;
+    faceRejectedCount: number;
+    skinRejectedCount: number;
+    clutterRejectedCount: number;
+    faceCalibrated: boolean;
     onnxReady: boolean;
     onnxProvider: string;
     onnxAvgInferMs: number;
@@ -229,6 +263,10 @@ export class VisionTracker {
       roiRescueHits: this.roiRescueHits,
       posePalmHits: this.posePalmHits,
       onnxHandHits: this.onnxHandHits,
+      faceRejectedCount: this.faceRejectedCount,
+      skinRejectedCount: this.skinRejectedCount,
+      clutterRejectedCount: this.clutterRejectedCount,
+      faceCalibrated: this.skinModel.isCalibrated(),
       onnxReady: onnxStatus.ready,
       onnxProvider: onnxStatus.provider,
       onnxAvgInferMs: onnxStatus.avgInferMs,
@@ -257,9 +295,15 @@ export class VisionTracker {
     maxPeople = 0,
     onProgress?: (msg: string) => void,
     labels: VisionStatusLabels = DEFAULT_VISION_LABELS,
+    enableOnnx = true,
   ): Promise<void> {
     if (this.loading) return;
-    if (this.ready && this.maxPeople === maxPeople) return;
+    if (this.ready && this.maxPeople === maxPeople) {
+      if (enableOnnx && !this.onnx.isReady()) {
+        void this.onnx.init();
+      }
+      return;
+    }
 
     this.loading = true;
     // 0 表示「不限（自动多人）」；单人底层也预留 2 Pose / 4 Hand 候选冗余防重影挤占真手（最终输出仍严控 1 人 2 手）
@@ -278,7 +322,7 @@ export class VisionTracker {
           await this.poseLandmarker.setOptions({ numPoses: modelMaxPoses });
           await this.handLandmarker.setOptions({ numHands: modelMaxHands });
           this.resetTrackingState(true);
-          if (!this.onnx.isReady()) {
+          if (enableOnnx && !this.onnx.isReady()) {
             void this.onnx.init();
           }
           report(labels.ready);
@@ -306,8 +350,10 @@ export class VisionTracker {
       this.roiHandLandmarker = nextRoiHand;
       this.ready = true;
       report(labels.ready);
-      // 后台非阻塞预热轻量 ONNX 全向手部检测模型（绝不阻塞首屏就绪）
-      void this.onnx.init();
+      // 仅在启用 ONNX 的档位（桌面 / 视频模式）后台非阻塞预热
+      if (enableOnnx) {
+        void this.onnx.init();
+      }
     } catch (err) {
       // 仅在没有旧可用实例时才置 ready=false
       if (!this.poseLandmarker || !this.handLandmarker) {
@@ -360,10 +406,10 @@ export class VisionTracker {
     const optsBase = {
       runningMode: 'VIDEO' as const,
       numHands,
-      // 搭配全向几何校验 + Spatial NMS 强拒识，适度降低阈值确保暗光/侧手/模糊/三人远景 6 只手全检出
-      minHandDetectionConfidence: 0.28,
-      minHandPresenceConfidence: 0.26,
-      minTrackingConfidence: 0.2,
+      // MediaPipe 21 点几何校验在空房间已实测 0 误检，适当放宽回调 01/02 高连贯率
+      minHandDetectionConfidence: 0.3,
+      minHandPresenceConfidence: 0.28,
+      minTrackingConfidence: 0.22,
     };
     try {
       return await HandLandmarker.createFromOptions(vision, {
@@ -384,8 +430,8 @@ export class VisionTracker {
     const optsBase = {
       runningMode: 'IMAGE' as const,
       numHands: 1,
-      minHandDetectionConfidence: 0.24,
-      minHandPresenceConfidence: 0.22,
+      minHandDetectionConfidence: 0.32,
+      minHandPresenceConfidence: 0.3,
     };
     try {
       return await HandLandmarker.createFromOptions(vision, {
@@ -408,6 +454,7 @@ export class VisionTracker {
     video: HTMLVideoElement,
     priority: 'fps' | 'quality' = 'fps',
     forceInfer = false,
+    inferMaxDim?: number,
   ): HTMLVideoElement | HTMLCanvasElement {
     const vw = video.videoWidth;
     const vh = video.videoHeight;
@@ -415,21 +462,24 @@ export class VisionTracker {
 
     // 策略分离：
     // - 离线二遍导出（forceInfer）：640px 最高精度
-    // - 实录视频预览（quality）：512px（提速 ~36% 像素，兼顾 6 手识别与 26–30 FPS）
-    // - 实时摄像头（fps）：默认 416px，过载自动回退 384px 保底 >=30 FPS
+    // - 实录视频预览（quality）：512px（提速 ~36% 像素，兼顾 6 手识别与流畅度）
+    // - 实时摄像头（fps）：遵循设备档位（电脑 416px 过载回退 384px；手机 320px）
     const isMultiOrWide = vw > vh || this.trackedPersons.length >= 2;
+    const desktopDim =
+      this.adaptiveIntervalBoostMs >= 16 && !isMultiOrWide ? INFER_DIM_SINGLE_FAST : INFER_DIM_SINGLE;
     const targetMaxDim = forceInfer
       ? 640
       : priority === 'quality'
         ? 512
-        : this.adaptiveIntervalBoostMs >= 16 && !isMultiOrWide
-          ? INFER_DIM_SINGLE_FAST
-          : INFER_DIM_SINGLE;
+        : inferMaxDim !== undefined
+          ? this.adaptiveIntervalBoostMs >= 16 && !isMultiOrWide
+            ? Math.min(inferMaxDim, INFER_DIM_SINGLE_FAST)
+            : inferMaxDim
+          : desktopDim;
     const maxSide = Math.max(vw, vh);
-    const profile = computeLowLightProfile(this.motion.getAverageLuma());
-    if (maxSide <= targetMaxDim && profile.cssFilter === 'none') return video;
+    if (maxSide <= targetMaxDim) return video;
 
-    const scale = maxSide > targetMaxDim ? targetMaxDim / maxSide : 1;
+    const scale = targetMaxDim / maxSide;
     const tw = Math.max(128, Math.round(vw * scale));
     const th = Math.max(128, Math.round(vh * scale));
     if (!this.inferCanvas) {
@@ -442,13 +492,13 @@ export class VisionTracker {
       this.inferCanvas.height = th;
     }
 
-    // 仅在暗光环境下施加温和提亮（正常亮度为 'none'，零高光过曝、原画质零改变）
-    this.inferCtx.filter = profile.cssFilter;
+    // 已彻底移除全图暗部提亮滤镜，仅做纯缩放绘制
+    this.inferCtx.filter = 'none';
     this.inferCtx.drawImage(video, 0, 0, tw, th);
     return this.inferCanvas;
   }
 
-  /** 在单人模式下对缺失槽位执行 192×192 暗光锐化 ROI 局部放大二次精检 */
+  /** 在单人模式下对缺失槽位执行 192×192 轻度边缘锐化（不提亮、无 Gamma）ROI 局部放大二次精检 */
   private runRoiHandRescue(
     video: HTMLVideoElement,
     center: Point2D,
@@ -472,11 +522,9 @@ export class VisionTracker {
     rCtx.filter = 'none';
     rCtx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, ROI_SIZE, ROI_SIZE);
 
-    const profile = computeLowLightProfile(this.motion.getAverageLuma());
     try {
       const imgData = rCtx.getImageData(0, 0, ROI_SIZE, ROI_SIZE);
-      const lut = buildGammaLut(profile.gamma);
-      applyLowLightSharpenRGBA(imgData.data, ROI_SIZE, ROI_SIZE, lut, profile.sharpen);
+      applyRoiEdgeSharpenRGBA(imgData.data, ROI_SIZE, ROI_SIZE, 0.24);
       rCtx.putImageData(imgData, 0, 0);
     } catch {
       return null;
@@ -491,7 +539,7 @@ export class VisionTracker {
     const lms = roiRes.landmarks?.[0];
     if (!lms || lms.length < 18) return null;
     const score = roiRes.handedness?.[0]?.[0]?.score ?? 0.55;
-    if (score < 0.22) return null;
+    if (score < 0.28) return null;
 
     const mappedPts = lms.map((lm) => mapRoiPointToNormalized(lm, crop, vw, vh, mirror));
     if (!isValidHandGeometry(mappedPts)) return null;
@@ -519,62 +567,33 @@ export class VisionTracker {
     this.motion.update(video, opts.mirror);
 
     // 渲染中间帧（两次模型推理之间）：
-    // 先用帧差运动质心校正高速挥舞的手（严格限制在人物专属护栏内），否则用带阻尼前向预测（<=48ms）
+    // 彻底移除帧差质心暴力覆写（根治 60fps 高速来回抽动），仅在高速时沿平滑速度做微幅运动学预测
     const baseInterval = opts.minDetectIntervalMs ?? 32;
-    const minInterval = Math.min(85, baseInterval + this.adaptiveIntervalBoostMs);
+    const minInterval = Math.min(68, baseInterval + this.adaptiveIntervalBoostMs);
     if (
       !opts.forceInfer &&
       this.lastFrame &&
       (video.currentTime === this.lastVideoTime || nowMs - this.lastDetectMs < minInterval)
     ) {
-      const leadSec = Math.min(0.048, Math.max(0, (nowMs - this.lastDetectMs) / 1000));
+      const leadSec = Math.min(0.022, Math.max(0, (nowMs - this.lastDetectMs) / 1000));
       if (leadSec > 0.002 && this.lastFrame.hands.length > 0) {
         const isMulti = this.lastCorridors.length >= 2;
         const predictedHands = this.lastFrame.hands.map((h) => {
-          // 低速/准静止手不做中间帧外推，彻底消除「推出去又拉回来」的锯齿抽动
           const handSpeed = Math.hypot(h.vx ?? 0, h.vy);
           if (handSpeed <= 0.45) {
             return h;
           }
-          const predAnchor = predictPointWithDamping(h.anchor, h.vx ?? 0, h.vy, leadSec, 10);
-          const predWrist = predictPointWithDamping(h.wrist, h.vx ?? 0, h.vy, leadSec, 10);
+          const rawPredAnchor = predictPointWithDamping(h.anchor, h.vx ?? 0, h.vy, leadSec, 14, true);
+          const rawPredWrist = predictPointWithDamping(h.wrist, h.vx ?? 0, h.vy, leadSec, 14, true);
+          const maxDyStep = 0.035;
+          const dyA = Math.max(-maxDyStep, Math.min(maxDyStep, rawPredAnchor.y - h.anchor.y));
+          const dyW = Math.max(-maxDyStep, Math.min(maxDyStep, rawPredWrist.y - h.wrist.y));
+          const predAnchor = { x: rawPredAnchor.x, y: h.anchor.y + dyA };
+          const predWrist = { x: rawPredWrist.x, y: h.wrist.y + dyW };
           const corr = this.lastCorridors.find((c) => c.personIndex === h.personIndex);
-          // 多人时夹紧在所属人物专属护栏内，杜绝中间帧越界串人
           if (isMulti && corr) {
             predAnchor.x = Math.max(corr.minX, Math.min(corr.maxX, predAnchor.x));
             predWrist.x = Math.max(corr.minX, Math.min(corr.maxX, predWrist.x));
-          }
-          // 大幅度/高速挥舞时优先吸向方向感知前缘帧差像素质心（暗光低快门下不滞后！）
-          if (Math.abs(h.vy) > 0.42) {
-            const ownerCx = corr?.cx ?? 0.5;
-            const isLeftSlot = h.anatomicalSide === 'Left';
-            const radiusX = isMulti ? 0.075 : 0.13;
-            const radiusY = isMulti ? 0.28 : 0.46;
-            const minX =
-              isMulti && corr
-                ? Math.max(corr.minX, predAnchor.x - radiusX)
-                : isLeftSlot
-                  ? 0
-                  : Math.max(0, ownerCx - 0.04);
-            const maxX =
-              isMulti && corr
-                ? Math.min(corr.maxX, predAnchor.x + radiusX)
-                : isLeftSlot
-                  ? Math.min(1, ownerCx + 0.04)
-                  : 1;
-            const mc = this.motion.findMotionCentroid(predAnchor, radiusX, radiusY, minX, maxX, true, h.vy);
-            if (mc && mc.energy > 0.12) {
-              const blendY = Math.min(0.92, 0.56 + mc.energy * 0.36);
-              const blendX = Math.min(0.24, 0.1 + mc.energy * 0.14);
-              const nx = predAnchor.x + (mc.point.x - predAnchor.x) * blendX;
-              const ny = predAnchor.y + (mc.point.y - predAnchor.y) * blendY;
-              const clampedX = isMulti && corr ? Math.max(corr.minX, Math.min(corr.maxX, nx)) : nx;
-              return {
-                ...h,
-                anchor: { x: clampedX, y: ny },
-                wrist: { x: clampedX, y: ny },
-              };
-            }
           }
           return { ...h, anchor: predAnchor, wrist: predWrist };
         });
@@ -602,15 +621,20 @@ export class VisionTracker {
     let handResult;
     const inferStartMs = performance.now();
     try {
-      const inferInput = this.prepareInferInput(video, priority, Boolean(opts.forceInfer));
+      const inferInput = this.prepareInferInput(
+        video,
+        priority,
+        Boolean(opts.forceInfer),
+        opts.inferMaxDim,
+      );
       // 单调递增时间戳，彻底防止离线分析或循环重播时触发 WASM timestamp mismatch
       const inferTs = Math.max(this.lastInferTsMs + 1, Math.round(nowMs));
       this.lastInferTsMs = inferTs;
 
       // 策略分离：
       // - 离线二遍导出（forceInfer）：Pose Full 逐帧推理（poseStride=1）
-      // - 视频预览（quality）：15 Hz Pose Full（poseStride=2）+ 30 Hz HandLandmarker，兼顾高精度与 26–30 FPS
-      // - 实时摄像头（fps）：Pose 隔帧调度，死守 >=30 FPS
+      // - 视频预览（quality）：15 Hz Pose Full（poseStride=2）+ 30 Hz HandLandmarker
+      // - 实时摄像头（fps）：桌面优先放开 45–60Hz Hand 推理；Pose 隔帧调度稳住帧率
       this.inferTick += 1;
       const poseStride = opts.forceInfer
         ? 1
@@ -618,7 +642,7 @@ export class VisionTracker {
           ? 2
           : opts.framingMode === 'hands-only'
             ? 6
-            : this.lastFraming === 'hands-only'
+            : this.trackedPersons.length === 0 && this.lastFraming === 'hands-only'
               ? 5
               : this.adaptiveIntervalBoostMs >= 16
                 ? 4
@@ -628,7 +652,7 @@ export class VisionTracker {
         !this.cachedPoseResult.landmarks ||
         this.cachedPoseResult.landmarks.length === 0 ||
         this.inferTick % poseStride === 0 ||
-        nowMs - this.lastPoseDetectMs >= (priority === 'quality' ? 75 : 150);
+        nowMs - this.lastPoseDetectMs >= (priority === 'quality' ? 75 : 130);
 
       if (shouldRunPose) {
         poseResult = this.poseLandmarker.detectForVideo(inferInput, inferTs);
@@ -638,15 +662,13 @@ export class VisionTracker {
 
       handResult = this.handLandmarker.detectForVideo(inferInput, inferTs);
 
-      // 记录主推理耗时供自适应降频与单人 ROI 预算判断
+      // 记录主推理耗时供自适应降频与单人 ROI 预算判断（桌面宽松阈值以保持 45–60Hz 真推理）
       const costMs = performance.now() - inferStartMs;
       this.lastInferCostMs = costMs;
       if (priority === 'fps') {
-        if (costMs > 30) {
-          this.adaptiveIntervalBoostMs = Math.min(48, this.adaptiveIntervalBoostMs + 8);
-        } else if (costMs > 20) {
-          this.adaptiveIntervalBoostMs = Math.min(28, this.adaptiveIntervalBoostMs + 3);
-        } else if (costMs < 14 && this.adaptiveIntervalBoostMs > 0) {
+        if (costMs > 28) {
+          this.adaptiveIntervalBoostMs = Math.min(32, this.adaptiveIntervalBoostMs + 6);
+        } else if (costMs < 13 && this.adaptiveIntervalBoostMs > 0) {
           this.adaptiveIntervalBoostMs = Math.max(0, this.adaptiveIntervalBoostMs - 2);
         }
       } else {
@@ -872,17 +894,31 @@ export class VisionTracker {
         ? computePosePalmAnchor(rightWrist, rightPinky, rightIndex, rightThumb, rightElbow, shoulderWidth)
         : undefined;
 
+      const leftWristVis = lmList[15] ? (typeof lmList[15].visibility === 'number' ? lmList[15].visibility : 1) : 0;
+      const rightWristVis = lmList[16] ? (typeof lmList[16].visibility === 'number' ? lmList[16].visibility : 1) : 0;
+      const nose = isVisible(lmList[0], 0.25) ? pts[0] : undefined;
+      const facePoints: Point2D[] = [];
+      for (let fi = 0; fi <= 10; fi++) {
+        if (isVisible(lmList[fi], 0.25)) {
+          facePoints.push(pts[fi]);
+        }
+      }
+      const faceBox = computePoseFaceBox(facePoints, shoulderWidth, nose);
+
       return {
         personIndex: assignedIds[idx],
         landmarks: pts,
         shoulderWidth,
-        nose: isVisible(lmList[0], 0.25) ? pts[0] : undefined,
+        nose,
+        faceBox,
         leftShoulder,
         rightShoulder,
         leftElbow,
         rightElbow,
         leftWrist,
         rightWrist,
+        leftWristVis,
+        rightWristVis,
         leftPalm: leftPalmRes?.palm,
         rightPalm: rightPalmRes?.palm,
         leftHandAngle: leftPalmRes?.angle,
@@ -915,8 +951,78 @@ export class VisionTracker {
       activeFraming = this.lastFraming;
     }
 
+    // 2a.5) 异步预读 ONNX 头脸框与手框（同一帧内统一构建人脸排除区 + 刷新人脸肤色模型）
+    const enableOnnx = opts.enableOnnx !== false;
+    let onnxBoxes: OnnxHandBox[] = [];
+    let onnxAgeMs = 0;
+    let onnxHasPerson = false;
+    let onnxHeadFaceBoxes: FaceExclusionBox[] = [];
+    if (enableOnnx) {
+      if (!this.onnx.isReady()) {
+        void this.onnx.init();
+      } else {
+        if (!opts.forceInfer) {
+          const onnxInterval =
+            opts.onnxIntervalMs ?? (priority === 'quality' ? 45 : 55);
+          this.onnx.scheduleIfIdle(
+            video,
+            nowMs,
+            opts.mirror,
+            this.motion.getAverageLuma(),
+            onnxInterval,
+          );
+        }
+        const onnxRes = this.onnx.getFreshResult(nowMs, video.currentTime, 120);
+        onnxBoxes = onnxRes.boxes;
+        onnxAgeMs = onnxRes.ageMs;
+        onnxHasPerson = onnxRes.hasPerson;
+        const recentHeadFaces = this.onnx.getRecentHeadFaceBoxes(nowMs, video.currentTime, 450);
+        onnxHeadFaceBoxes = recentHeadFaces.map((b) => ({
+          x1: b.x1,
+          y1: b.y1,
+          x2: b.x2,
+          y2: b.y2,
+          kind: b.kind,
+        }));
+      }
+    }
+
+    const freshFaceRegions: FaceExclusionBox[] = [];
+    const skinCalibrationBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+    for (const p of persons) {
+      if (p.faceBox) {
+        freshFaceRegions.push({ ...p.faceBox, kind: 'pose' });
+        skinCalibrationBoxes.push(p.faceBox);
+      }
+    }
+    for (const hf of onnxHeadFaceBoxes) {
+      freshFaceRegions.push(hf);
+      if (hf.kind === 'face') {
+        skinCalibrationBoxes.push(hf);
+      }
+    }
+
+    if (freshFaceRegions.length > 0) {
+      this.cachedFaceRegions = freshFaceRegions;
+      this.cachedFaceRegionsMs = nowMs;
+    }
+    const frameFaceRegions =
+      freshFaceRegions.length > 0
+        ? freshFaceRegions
+        : this.cachedFaceRegionsMs >= 0 && nowMs - this.cachedFaceRegionsMs <= 350
+          ? this.cachedFaceRegions
+          : [];
+
+    const colorGrid = this.motion.getColorGrid();
+    if (colorGrid && skinCalibrationBoxes.length > 0) {
+      this.skinModel.updateFromFaceBoxes(colorGrid, skinCalibrationBoxes, nowMs);
+    }
+
+    const dtMs = dtSec * 1000;
+
     // 2b) 计算人物专属水平护栏 + 构建近期持久轨迹快照（彻底消灭固定 6 桶与跨人重排！）
     const corridors = computePersonCorridors(this.trackedPersons, persons, nowMs, 750);
+    const hasPersonContext = persons.length > 0 || corridors.length > 0;
     this.lastCorridors = corridors;
     const corridorById = new Map(corridors.map((c) => [c.personIndex, c]));
     const isMultiScene = corridors.length >= 2;
@@ -940,8 +1046,9 @@ export class VisionTracker {
     }
 
     const candByIndex = new Map(candidates.map((c) => [c.index, c]));
+    // 只要检测到人体走廊（含近景大特写），始终守住左右中轴护栏，防止左右手跨脸撞槽
     const assignments =
-      activeFraming !== 'hands-only' && corridors.length > 0
+      corridors.length > 0
         ? associateHandsToCorridors(candidates, corridors, prevTracks)
         : associateHandsWithoutPose(candidates, prevTracks, opts.maxPeople);
 
@@ -976,7 +1083,60 @@ export class VisionTracker {
 
       const existing = this.prevHands.get(id);
       const isNewHand = !existing || nowMs - existing.lastSeenMs > 460;
+      const isLockedHand = Boolean(existing && !isNewHand && existing.seenStreak >= 2);
       const predWrist = prevTracks.get(id)?.predictedWrist;
+
+      // 全通道强拒识（入场严、锁定后宽）+ 统一脸区排除（彻底取消高分绕过！）
+      if (!isLockedHand && cand.hintScore < 0.32) {
+        continue;
+      }
+      const candRect = this.computePointsBounds(pts);
+      const inFace = isPointInFaceExclusionZone(rawAnchor, person, frameFaceRegions, candRect);
+      const handSpeedNow = existing ? Math.hypot(existing.vx, existing.vy) : 0;
+      const armLink = this.hasPoseArmLink(rawAnchor, person);
+      const nextFaceDwellMs = inFace
+        ? (isNewHand || !existing ? dtMs : existing.faceDwellMs + dtMs)
+        : 0;
+      if (
+        !canPassFaceGate({
+          inFace,
+          everLockedOutsideFace: Boolean(!isNewHand && existing?.everLockedOutsideFace),
+          handSpeed: handSpeedNow,
+          hasArmLink: armLink,
+          dwellInFaceMs: nextFaceDwellMs,
+        })
+      ) {
+        this.faceRejectedCount += 1;
+        continue;
+      }
+
+      if (!isLockedHand && !armLink) {
+        const skin = this.skinModel.evaluateRegion(colorGrid, candRect, nowMs);
+        if (
+          skin.calibrated &&
+          ((skin.skinRatio < 0.1 && cand.hintScore < 0.72) ||
+            (skin.skinRatio < 0.06 && skin.achromaticRatio > 0.65))
+        ) {
+          this.skinRejectedCount += 1;
+          continue;
+        }
+        const handMotion =
+          this.motion.findMotionCentroid(rawAnchor, 0.08, 0.12)?.energy ?? 0;
+        const confirmedSkin = skin.calibrated && skin.skinRatio >= 0.22;
+        if (
+          this.clutterSuppressor.observeAndCheck(
+            rawAnchor,
+            dtMs,
+            nowMs,
+            handMotion,
+            armLink,
+            confirmedSkin,
+          )
+        ) {
+          this.clutterRejectedCount += 1;
+          continue;
+        }
+      }
 
       // 各向异性 + 预测轨迹校验门控：单人大振幅垂直甩手（8.5）畅通放行，水平瞬移乱飞仍严格拦截
       if (
@@ -1015,6 +1175,12 @@ export class VisionTracker {
         nowMs,
       );
       prev.seenStreak = isNewHand ? 1 : Math.min(20, prev.seenStreak + 1);
+      prev.faceDwellMs = nextFaceDwellMs;
+      if (isNewHand) {
+        prev.everLockedOutsideFace = false;
+      } else if (prev.seenStreak >= 2 && !inFace) {
+        prev.everLockedOutsideFace = true;
+      }
 
       const stableAnchor = this.stabilizeAnchor(prev, rawAnchor, 'hand', dtSec, isNewHand);
       // 融合轻量卡尔曼滤波 + One-Euro Filter（全向手拐点极速跟手 + 低速稳如磐石）
@@ -1029,35 +1195,28 @@ export class VisionTracker {
       const anchor = prev.anchorFilter.filter(stableAnchor, nowMs);
       const angle = prev.angleFilter.filter(rawAngle, nowMs);
 
-      const rawVx = (wrist.x - prev.wrist.x) / dtSec;
-      const rawVy = (wrist.y - prev.wrist.y) / dtSec;
-      const safeRawVx = Number.isFinite(rawVx) ? rawVx : 0;
-      const safeRawVy = Number.isFinite(rawVy) ? rawVy : 0;
-      const clampedVx = Math.max(-4.5, Math.min(4.5, safeRawVx));
-      const clampedVy = Math.max(-5.5, Math.min(5.5, safeRawVy));
-      const prevVx = Number.isFinite(prev.vx) ? prev.vx : 0;
-      const prevVy = Number.isFinite(prev.vy) ? prev.vy : 0;
-      const vx = prev.lastSeenMs === nowMs ? clampedVx : (prevVx * 0.25 + clampedVx * 0.45 + kf.vx * 0.3);
-      const vy = prev.lastSeenMs === nowMs ? clampedVy : (prevVy * 0.2 + clampedVy * 0.45 + kf.vy * 0.35);
+      const { vx, vy } = this.computeSmoothedVelocity(prev, wrist, kf.vx, kf.vy, dtSec, isNewHand);
 
-      // 出生确认防抖（拒识单帧幽灵杂点）：新出现的低置信度候选手至少连续 2 帧才弹出贴纸
-      const confirmed = prev.seenStreak >= 2 || cand.hintScore >= 0.62 || Boolean(prevTracks.get(id));
+      // 分层出生确认：高置信度 21 点真手（非人脸区）首帧即刻跟手，低置信度走 2 帧确认
+      const confirmed = prev.seenStreak >= 2 || (cand.hintScore >= 0.58 && !inFace);
 
+      // 近景底边手腕出画但手掌在镜时，以掌心/手腕较高者判定举手，消除 HUD 报 2 只手却不画字的问题
+      const raisedCheckPt: Point2D = { x: wrist.x, y: Math.min(anchor.y, wrist.y) };
       const raised =
         confirmed &&
         (activeFraming === 'hands-only'
-          ? wrist.y < (prev.raised ? 0.98 : 0.95)
+          ? raisedCheckPt.y < (prev.raised ? 0.985 : 0.96)
           : person
             ? isWristRaisedNormalized(
                 slotSide === 'Left' ? person.leftShoulder : person.rightShoulder,
                 slotSide === 'Left' ? person.leftElbow : person.rightElbow,
-                wrist,
+                raisedCheckPt,
                 person.shoulderWidth,
                 prev.raised,
                 activeFraming,
                 Math.abs(vy),
               )
-            : wrist.y < (prev.raised ? 0.95 : 0.92));
+            : raisedCheckPt.y < (prev.raised ? 0.96 : 0.93));
 
       const label = sideToLabel(slotSide, opts.mappingMode, yearIsLeft);
 
@@ -1092,26 +1251,10 @@ export class VisionTracker {
       });
     }
 
-    // 2b.5) 异步触发轻量 ONNX 全向手检测并读取最新鲜的手框（主线程零等待）
-    let onnxBoxes: OnnxHandBox[] = [];
-    if (this.onnx.isReady()) {
-      const hasMissingSoloHand =
-        (opts.maxPeople === 1 || corridors.length <= 1) && hands.length < 2;
-      const onnxInterval = hasMissingSoloHand ? 36 : priority === 'quality' ? 45 : 65;
-      if (!opts.forceInfer) {
-        this.onnx.scheduleIfIdle(
-          video,
-          nowMs,
-          opts.mirror,
-          this.motion.getAverageLuma(),
-          onnxInterval,
-        );
-      }
-      onnxBoxes = this.onnx.getFreshBoxes(nowMs, video.currentTime, 200);
-    }
-
-    // 2c) 单人局部 ROI 放大二次精检（每帧最多 1 次轮转补检，专治暗光/低快门模糊/手侧边）
+    // 2c) 单人局部 ROI 放大二次精检（仅在启用 ROI 的档位运行，每帧最多 1 次轮转补检）
+    const enableRoiRescue = opts.enableRoiRescue !== false;
     const isSingleRescueAllowed =
+      enableRoiRescue &&
       (opts.maxPeople === 1 || corridors.length <= 1) &&
       this.roiHandLandmarker !== null &&
       (Boolean(opts.forceInfer) || this.lastInferCostMs < 26);
@@ -1134,17 +1277,28 @@ export class VisionTracker {
         side: 'Left' | 'Right';
         posePalm?: Point2D;
         poseWrist?: Point2D;
+        wristVis: number;
       }> = [
-        { side: 'Left', posePalm: soloPerson?.leftPalm, poseWrist: soloPerson?.leftWrist },
-        { side: 'Right', posePalm: soloPerson?.rightPalm, poseWrist: soloPerson?.rightWrist },
+        {
+          side: 'Left',
+          posePalm: soloPerson?.leftPalm,
+          poseWrist: soloPerson?.leftWrist,
+          wristVis: soloPerson?.leftWristVis ?? 0,
+        },
+        {
+          side: 'Right',
+          posePalm: soloPerson?.rightPalm,
+          poseWrist: soloPerson?.rightWrist,
+          wristVis: soloPerson?.rightWristVis ?? 0,
+        },
       ];
 
       // 将 Pose 左右手按屏幕 X 与 soloCx 对齐（防止翻掌/镜像反向）
-      const poseSideCandidates: Array<{ point: Point2D }> = [];
+      const poseSideCandidates: Array<{ point: Point2D; wristVis: number }> = [];
       for (const sp of sideSpecs) {
         const pt = sp.posePalm ?? sp.poseWrist;
         if (pt && pt.x >= -0.06 && pt.x <= 1.06 && pt.y >= -0.06 && pt.y <= 1.06) {
-          poseSideCandidates.push({ point: pt });
+          poseSideCandidates.push({ point: pt, wristVis: sp.wristVis });
         }
       }
 
@@ -1152,8 +1306,51 @@ export class VisionTracker {
         const key = `p${soloPid}-${slotSide}`;
         if (activeHandIds.has(key) || usedScreenSlots.has(key)) continue;
 
-        // 优先使用 ONNX 全向手框引导缺失槽位 ROI 裁剪，其次 Pose 手掌点，最后历史轨迹预测
+        // 仅在有高置信 ONNX 框（且通过脸区、手臂连通/活跃运动、静态抑制与肤色校验）、高可见度 Pose 腕点或已锁定活跃轨迹时才发起 ROI 救手
         const onnxHint = onnxBoxes.find((b) => {
+          if (b.score < 0.45 || !isValidOnnxHandBox(b)) return false;
+          if (isPointInFaceExclusionZone({ x: b.cx, y: b.cy }, soloPerson, frameFaceRegions, b)) {
+            this.faceRejectedCount += 1;
+            return false;
+          }
+          const boxMotion =
+            this.motion.findMotionCentroid({ x: b.cx, y: b.cy }, 0.08, 0.12)?.energy ?? 0;
+          const hintArmLink = this.hasPoseArmLink({ x: b.cx, y: b.cy }, soloPerson);
+          if (!hasPersonContext) {
+            const allowed = shouldAllowOnnxBoxWithoutPerson({
+              isLockedTrack: false,
+              hasActiveMediaPipeHand: hands.length > 0,
+              boxScore: b.score,
+              motionEnergy: boxMotion,
+              boxCy: b.cy,
+              hasOnnxPerson: onnxHasPerson,
+            });
+            if (!allowed) return false;
+          } else if (!hintArmLink && boxMotion < 0.1) {
+            this.clutterRejectedCount += 1;
+            return false;
+          }
+          if (
+            this.clutterSuppressor.observeAndCheck(
+              { x: b.cx, y: b.cy },
+              dtMs,
+              nowMs,
+              boxMotion,
+              hintArmLink,
+              false,
+            )
+          ) {
+            this.clutterRejectedCount += 1;
+            return false;
+          }
+          const hintSkin = this.skinModel.evaluateRegion(colorGrid, b, nowMs);
+          if (hintSkin.calibrated) {
+            const minHintSkin = boxMotion >= 0.16 ? 0.08 : 0.14;
+            if (hintSkin.skinRatio < minHintSkin) {
+              this.skinRejectedCount += 1;
+              return false;
+            }
+          }
           const inSide = slotSide === 'Left' ? b.cx < soloCx : b.cx >= soloCx;
           if (!inSide) return false;
           if (Math.abs(b.cx - soloCx) > Math.max(0.32, soloSw * 1.65)) return false;
@@ -1161,12 +1358,13 @@ export class VisionTracker {
             (h) => Math.hypot(h.anchor.x - b.cx, h.anchor.y - b.cy) < 0.085,
           );
         });
-        const poseHint = poseSideCandidates.find((c) =>
-          slotSide === 'Left' ? c.point.x < soloCx : c.point.x >= soloCx,
-        );
+        const poseHint = poseSideCandidates.find((c) => {
+          if (c.wristVis < 0.45) return false;
+          return slotSide === 'Left' ? c.point.x < soloCx : c.point.x >= soloCx;
+        });
         const rec = this.prevHands.get(key);
         const recentTrack =
-          rec && nowMs - rec.lastSeenMs <= 460
+          rec && nowMs - rec.lastSeenMs <= 460 && rec.seenStreak >= 2
             ? predictPointWithDamping(rec.anchor, rec.vx, rec.vy, Math.min(0.12, (nowMs - rec.lastSeenMs) / 1000), 8, true)
             : null;
         const center = onnxHint ? { x: onnxHint.cx, y: onnxHint.cy } : (poseHint?.point ?? recentTrack);
@@ -1213,6 +1411,32 @@ export class VisionTracker {
 
           const existing = this.prevHands.get(target.key);
           const isNewRoi = !existing || nowMs - existing.lastSeenMs > 460;
+          const roiRect = this.computePointsBounds(pts);
+          const roiInFace = isPointInFaceExclusionZone(
+            rawAnchor,
+            soloPerson,
+            frameFaceRegions,
+            roiRect,
+          );
+          const roiArmLink = this.hasPoseArmLink(rawAnchor, soloPerson);
+          const roiSpeed = existing ? Math.hypot(existing.vx, existing.vy) : 0;
+          const roiFaceDwell = roiInFace
+            ? (isNewRoi || !existing ? dtMs : existing.faceDwellMs + dtMs)
+            : 0;
+          // 统一分态脸区门控（取消高分绕过）
+          if (
+            !canPassFaceGate({
+              inFace: roiInFace,
+              everLockedOutsideFace: Boolean(!isNewRoi && existing?.everLockedOutsideFace),
+              handSpeed: roiSpeed,
+              hasArmLink: roiArmLink,
+              dwellInFaceMs: roiFaceDwell,
+            })
+          ) {
+            this.faceRejectedCount += 1;
+            continue;
+          }
+
           const prev = this.getOrCreateRecord(
             target.key,
             soloPid,
@@ -1225,6 +1449,12 @@ export class VisionTracker {
             nowMs,
           );
           prev.seenStreak = isNewRoi ? 1 : Math.min(20, prev.seenStreak + 1);
+          prev.faceDwellMs = roiFaceDwell;
+          if (isNewRoi) {
+            prev.everLockedOutsideFace = false;
+          } else if (prev.seenStreak >= 2 && !roiInFace) {
+            prev.everLockedOutsideFace = true;
+          }
           const stableAnchor = this.stabilizeAnchor(prev, rawAnchor, 'roi', dtSec, isNewRoi);
           if (isNewRoi || !prev.kalman.isInitialized()) {
             prev.kalman.reset(stableAnchor.x, stableAnchor.y, 0, 0);
@@ -1236,31 +1466,23 @@ export class VisionTracker {
           const anchor = prev.anchorFilter.filter(stableAnchor, nowMs);
           const angle = prev.angleFilter.filter(rawAngle, nowMs);
 
-          const rawVx = (wrist.x - prev.wrist.x) / dtSec;
-          const rawVy = (wrist.y - prev.wrist.y) / dtSec;
-          const vx =
-            prev.lastSeenMs === nowMs
-              ? Math.max(-4.5, Math.min(4.5, Number.isFinite(rawVx) ? rawVx : 0))
-              : prev.vx * 0.25 + Math.max(-4.5, Math.min(4.5, Number.isFinite(rawVx) ? rawVx : 0)) * 0.45 + kf.vx * 0.3;
-          const vy =
-            prev.lastSeenMs === nowMs
-              ? Math.max(-5.5, Math.min(5.5, Number.isFinite(rawVy) ? rawVy : 0))
-              : prev.vy * 0.2 + Math.max(-5.5, Math.min(5.5, Number.isFinite(rawVy) ? rawVy : 0)) * 0.45 + kf.vy * 0.35;
+          const { vx, vy } = this.computeSmoothedVelocity(prev, wrist, kf.vx, kf.vy, dtSec, isNewRoi);
 
+          const raisedCheckPt: Point2D = { x: wrist.x, y: Math.min(anchor.y, wrist.y) };
           const raised =
             activeFraming === 'hands-only'
-              ? wrist.y < (prev.raised ? 0.98 : 0.95)
+              ? raisedCheckPt.y < (prev.raised ? 0.985 : 0.96)
               : soloPerson
                 ? isWristRaisedNormalized(
                     target.slotSide === 'Left' ? soloPerson.leftShoulder : soloPerson.rightShoulder,
                     target.slotSide === 'Left' ? soloPerson.leftElbow : soloPerson.rightElbow,
-                    wrist,
+                    raisedCheckPt,
                     soloPerson.shoulderWidth,
                     prev.raised,
                     activeFraming,
                     Math.abs(vy),
                   )
-                : wrist.y < (prev.raised ? 0.95 : 0.92);
+                : raisedCheckPt.y < (prev.raised ? 0.96 : 0.93);
 
           const label = sideToLabel(target.slotSide, opts.mappingMode, yearIsLeft);
           prev.wrist = wrist;
@@ -1275,6 +1497,7 @@ export class VisionTracker {
           prev.personIndex = soloPid;
           activeHandIds.add(target.key);
           usedScreenSlots.add(target.key);
+          if (prev.seenStreak < 2) continue;
           this.roiRescueHits += 1;
 
           hands.push({
@@ -1309,6 +1532,7 @@ export class VisionTracker {
 
       const sortedOnnx = [...onnxBoxes].sort((a, b) => b.score - a.score);
       for (const box of sortedOnnx) {
+        if (!isValidOnnxHandBox(box)) continue;
         // 避免与 MediaPipe 精密手掌或 ROI 救回手重叠
         if (
           hands.some(
@@ -1344,8 +1568,8 @@ export class VisionTracker {
         let slotSide: 'Left' | 'Right' = preferSide;
         let key = `p${ownerPid}-${slotSide}`;
         if (activeHandIds.has(key) || usedScreenSlots.has(key)) {
-          // 仅单人模式下允许靠中线模糊时回退占用另一空槽
-          if (!isMultiScene) {
+          // 仅单人模式下且确实靠近人物中线（<= 0.12）时才允许回退占用另一空槽，严禁跨侧撞脸
+          if (!isMultiScene && Math.abs(box.cx - ownerCx) <= 0.12) {
             const altKey = `p${ownerPid}-${altSide}`;
             if (!activeHandIds.has(altKey) && !usedScreenSlots.has(altKey)) {
               slotSide = altSide;
@@ -1360,6 +1584,7 @@ export class VisionTracker {
 
         const existing = this.prevHands.get(key);
         const hasRecentTrack = Boolean(existing && nowMs - existing.lastSeenMs <= 520);
+        const isLockedOnnx = Boolean(hasRecentTrack && existing && existing.seenStreak >= 2);
         const nearPosePt =
           ownerPerson &&
           ((ownerPerson.leftPalm &&
@@ -1371,11 +1596,124 @@ export class VisionTracker {
             (ownerPerson.rightWrist &&
               Math.hypot(ownerPerson.rightWrist.x - box.cx, ownerPerson.rightWrist.y - box.cy) < 0.22));
 
-        // 已有轨迹/Pose 支撑时放宽至 0.24，全新孤立框要求 >= 0.34 防背景误检
-        const minScore = hasRecentTrack || nearPosePt ? 0.24 : 0.34;
-        if (box.score < minScore) continue;
+        const boxCenter = { x: box.cx, y: box.cy };
+        let rawAnchor = clampToVisibleEdge(computeOnnxBoxAnchor(box));
+        const boxArmLink = this.hasPoseArmLink(boxCenter, ownerPerson);
+        const boxMotionEnergy =
+          this.motion.findMotionCentroid(boxCenter, 0.08, 0.12)?.energy ?? 0;
+        const boxInFace = isPointInFaceExclusionZone(
+          rawAnchor,
+          ownerPerson,
+          frameFaceRegions,
+          box,
+        );
+        const isNewOnnx = !existing || nowMs - existing.lastSeenMs > 460;
+        const boxSpeed = existing ? Math.hypot(existing.vx, existing.vy) : 0;
+        const boxFaceDwell = boxInFace
+          ? (isNewOnnx || !existing ? dtMs : existing.faceDwellMs + dtMs)
+          : 0;
+        // 统一分态脸区门控（彻底取消高分绕过！）
+        if (
+          !canPassFaceGate({
+            inFace: boxInFace,
+            everLockedOutsideFace: Boolean(!isNewOnnx && existing?.everLockedOutsideFace),
+            handSpeed: boxSpeed,
+            hasArmLink: boxArmLink,
+            dwellInFaceMs: boxFaceDwell,
+          })
+        ) {
+          this.faceRejectedCount += 1;
+          continue;
+        }
 
-        const rawAnchor = clampToVisibleEdge(computeOnnxBoxAnchor(box));
+        const boxSkin = this.skinModel.evaluateRegion(colorGrid, box, nowMs);
+        if (!hasPersonContext) {
+          const allowed = shouldAllowOnnxBoxWithoutPerson({
+            isLockedTrack: isLockedOnnx,
+            hasActiveMediaPipeHand: hands.length > 0,
+            boxScore: box.score,
+            motionEnergy: boxMotionEnergy,
+            boxCy: box.cy,
+            hasOnnxPerson: onnxHasPerson,
+          });
+          if (!allowed) continue;
+        }
+
+        const isCloseupHeadOnly = Boolean(ownerPerson && activeFraming === 'hands-only');
+        const isFastBlurWave = boxMotionEnergy >= 0.16;
+
+        if (!isLockedOnnx) {
+          // 静态背景杂物驻留抑制（挂壁塑料袋/椅背/挂件）
+          if (
+            this.clutterSuppressor.observeAndCheck(
+              boxCenter,
+              dtMs,
+              nowMs,
+              boxMotionEnergy,
+              boxArmLink,
+              false,
+            )
+          ) {
+            this.clutterRejectedCount += 1;
+            continue;
+          }
+          // 近景无肘腕（排除顶部塑料袋区 cy >= 0.26）允许运动中 ONNX 补位；普通场景无手臂连通仍须强运动 + 高分
+          const allowCloseupMotionBox =
+            isCloseupHeadOnly &&
+            !boxArmLink &&
+            box.cy >= 0.26 &&
+            boxMotionEnergy >= 0.08 &&
+            box.score >= 0.44;
+          if (
+            hasPersonContext &&
+            !boxArmLink &&
+            !allowCloseupMotionBox &&
+            (boxMotionEnergy < 0.1 || box.score < 0.54)
+          ) {
+            this.clutterRejectedCount += 1;
+            continue;
+          }
+          // 人脸自校准 YCbCr 肤色色度校验：高速模糊在白衣前混色时适度放宽，静止塑料袋仍 100% 死锁
+          if (boxSkin.calibrated) {
+            const minSkinRatio = isFastBlurWave ? 0.08 : 0.16;
+            const blockAchromatic =
+              !isFastBlurWave && boxSkin.skinRatio < 0.24 && boxSkin.achromaticRatio > 0.55;
+            if (boxSkin.skinRatio < minSkinRatio || blockAchromatic) {
+              this.skinRejectedCount += 1;
+              continue;
+            }
+          }
+        } else if (!boxArmLink && !isFastBlurWave && boxSkin.calibrated && boxSkin.skinRatio < 0.08) {
+          // 释放误锁到静止非肤色杂物上的旧轨迹
+          this.skinRejectedCount += 1;
+          continue;
+        }
+
+        // 平衡阈值：真人在场且已锁定轨迹 0.26 无缝接力；靠近 Pose 的新槽位 0.38；近景运动补位 0.44；远离 Pose 的新框需 >=0.54
+        const minScore = isLockedOnnx
+          ? 0.26
+          : nearPosePt
+            ? 0.38
+            : isCloseupHeadOnly && box.cy >= 0.26 && boxMotionEnergy >= 0.08
+              ? 0.44
+              : 0.54;
+        if (box.score < minScore) continue;
+        if (hasPersonContext && !isLockedOnnx && !nearPosePt && boxMotionEnergy < 0.07 && box.cy < 0.18) {
+          continue;
+        }
+        // 已锁定轨迹的 ONNX 异步滞后补偿（仅顺向补偿且限幅 <= 0.035）
+        if (isLockedOnnx && existing && onnxAgeMs > 4) {
+          const ageSec = Math.min(0.06, onnxAgeMs / 1000);
+          const compDx = existing.vx * ageSec * 0.35;
+          const compDy = existing.vy * ageSec;
+          const sameDirY = Math.sign(compDy) === Math.sign(rawAnchor.y - existing.anchor.y);
+          if (sameDirY) {
+            rawAnchor = clampToVisibleEdge({
+              x: rawAnchor.x + Math.max(-0.02, Math.min(0.02, compDx)),
+              y: rawAnchor.y + Math.max(-0.035, Math.min(0.035, compDy)),
+            });
+          }
+        }
         const elbow = slotSide === 'Left' ? ownerPerson?.leftElbow : ownerPerson?.rightElbow;
         let rawAngle = existing?.angle ?? 0;
         if (elbow) {
@@ -1384,7 +1722,6 @@ export class VisionTracker {
           rawAngle = Math.max(-0.78, Math.min(0.78, (Math.atan2(dy, dx) + Math.PI / 2) * 0.72));
         }
 
-        const isNewOnnx = !existing || nowMs - existing.lastSeenMs > 460;
         const prev = this.getOrCreateRecord(
           key,
           ownerPid,
@@ -1397,6 +1734,12 @@ export class VisionTracker {
           nowMs,
         );
         prev.seenStreak = isNewOnnx ? 1 : Math.min(20, prev.seenStreak + 1);
+        prev.faceDwellMs = boxFaceDwell;
+        if (isNewOnnx) {
+          prev.everLockedOutsideFace = false;
+        } else if (prev.seenStreak >= 2 && !boxInFace) {
+          prev.everLockedOutsideFace = true;
+        }
         const stableAnchor = this.stabilizeAnchor(prev, rawAnchor, 'onnx', dtSec, isNewOnnx);
         if (isNewOnnx || !prev.kalman.isInitialized()) {
           prev.kalman.reset(stableAnchor.x, stableAnchor.y, 0, 0);
@@ -1408,27 +1751,23 @@ export class VisionTracker {
         const anchor = prev.anchorFilter.filter(stableAnchor, nowMs);
         const angle = prev.angleFilter.filter(rawAngle, nowMs);
 
-        const rawVx = (wrist.x - prev.wrist.x) / dtSec;
-        const rawVy = (wrist.y - prev.wrist.y) / dtSec;
-        const safeVx = Math.max(-4.5, Math.min(4.5, Number.isFinite(rawVx) ? rawVx : 0));
-        const safeVy = Math.max(-5.5, Math.min(5.5, Number.isFinite(rawVy) ? rawVy : 0));
-        const vx = prev.lastSeenMs === nowMs ? safeVx : prev.vx * 0.25 + safeVx * 0.45 + kf.vx * 0.3;
-        const vy = prev.lastSeenMs === nowMs ? safeVy : prev.vy * 0.2 + safeVy * 0.45 + kf.vy * 0.35;
+        const { vx, vy } = this.computeSmoothedVelocity(prev, wrist, kf.vx, kf.vy, dtSec, isNewOnnx);
 
+        const raisedCheckPt: Point2D = { x: wrist.x, y: Math.min(anchor.y, wrist.y) };
         const raised =
           activeFraming === 'hands-only'
-            ? wrist.y < (prev.raised ? 0.98 : 0.95)
+            ? raisedCheckPt.y < (prev.raised ? 0.985 : 0.96)
             : ownerPerson
               ? isWristRaisedNormalized(
                   slotSide === 'Left' ? ownerPerson.leftShoulder : ownerPerson.rightShoulder,
                   elbow,
-                  wrist,
+                  raisedCheckPt,
                   ownerPerson.shoulderWidth,
                   prev.raised,
                   activeFraming,
                   Math.abs(vy),
                 )
-              : wrist.y < (prev.raised ? 0.95 : 0.92);
+              : raisedCheckPt.y < (prev.raised ? 0.96 : 0.93);
 
         const label = sideToLabel(slotSide, opts.mappingMode, yearIsLeft);
         prev.wrist = wrist;
@@ -1443,6 +1782,8 @@ export class VisionTracker {
         prev.personIndex = ownerPid;
         activeHandIds.add(key);
         usedScreenSlots.add(key);
+        // 新槽位第 1 帧只蓄力不弹 6/7，消除单帧 ONNX 误检闪烁
+        if (prev.seenStreak < 2) continue;
         this.onnxHandHits += 1;
 
         hands.push({
@@ -1467,6 +1808,7 @@ export class VisionTracker {
       const corr = corridorById.get(p.personIndex);
       const wristItems: Array<{
         wrist?: Point2D;
+        wristVis: number;
         palm?: Point2D;
         handAngle?: number;
         elbow?: Point2D;
@@ -1474,6 +1816,7 @@ export class VisionTracker {
       }> = [
         {
           wrist: p.leftWrist,
+          wristVis: p.leftWristVis ?? 0,
           palm: p.leftPalm,
           handAngle: p.leftHandAngle,
           elbow: p.leftElbow,
@@ -1481,6 +1824,7 @@ export class VisionTracker {
         },
         {
           wrist: p.rightWrist,
+          wristVis: p.rightWristVis ?? 0,
           palm: p.rightPalm,
           handAngle: p.rightHandAngle,
           elbow: p.rightElbow,
@@ -1495,6 +1839,7 @@ export class VisionTracker {
       // 先过滤有效手腕；若双腕同时存在则按屏幕 X 严格分派左/右槽，避免靠胸前中线挥舞时撞槽漏手
       const validItems = wristItems.filter((pair): pair is {
         wrist: Point2D;
+        wristVis: number;
         palm?: Point2D;
         handAngle?: number;
         elbow?: Point2D;
@@ -1520,6 +1865,11 @@ export class VisionTracker {
 
         const existing = this.prevHands.get(key);
         const isNewPose = !existing || nowMs - existing.lastSeenMs > 460;
+        const isLockedPose = Boolean(existing && !isNewPose && existing.seenStreak >= 2 && nowMs - existing.lastSeenMs <= 420);
+        // 杜绝桌面/隐手低可见度脑补出 6/7：新槽位要求 wristVis >= 0.46，已锁定放宽至 0.28
+        const minVis = isLockedPose ? 0.28 : 0.46;
+        if (pair.wristVis < minVis) continue;
+
         const predWrist = prevTracks.get(key)?.predictedWrist;
         if (
           !isNewPose &&
@@ -1548,6 +1898,24 @@ export class VisionTracker {
             y: rawW.y - Math.max(0.025, p.shoulderWidth * 0.14),
           },
         );
+        const poseInFace = isPointInFaceExclusionZone(rawAnchor, p, frameFaceRegions);
+        const poseSpeed = existing ? Math.hypot(existing.vx, existing.vy) : 0;
+        const poseFaceDwell = poseInFace
+          ? (isNewPose || !existing ? dtMs : existing.faceDwellMs + dtMs)
+          : 0;
+        if (
+          !canPassFaceGate({
+            inFace: poseInFace,
+            everLockedOutsideFace: Boolean(!isNewPose && existing?.everLockedOutsideFace),
+            handSpeed: poseSpeed,
+            hasArmLink: true,
+            dwellInFaceMs: poseFaceDwell,
+          })
+        ) {
+          this.faceRejectedCount += 1;
+          continue;
+        }
+
         let rawAngle = pair.handAngle ?? 0;
         if (pair.handAngle === undefined && pair.elbow) {
           const dx = rawW.x - pair.elbow.x;
@@ -1567,6 +1935,12 @@ export class VisionTracker {
           nowMs,
         );
         prev.seenStreak = isNewPose ? 1 : Math.min(20, prev.seenStreak + 1);
+        prev.faceDwellMs = poseFaceDwell;
+        if (isNewPose) {
+          prev.everLockedOutsideFace = false;
+        } else if (prev.seenStreak >= 2 && !poseInFace) {
+          prev.everLockedOutsideFace = true;
+        }
         const isConfirmedPerson = Boolean(pair.shoulder);
         if (!isConfirmedPerson && prev.seenStreak < 2) continue;
 
@@ -1582,15 +1956,9 @@ export class VisionTracker {
         const anchor = prev.anchorFilter.filter(stableAnchor, nowMs);
         const angle = prev.angleFilter.filter(rawAngle, nowMs);
 
-        const rawVx = (w.x - prev.wrist.x) / dtSec;
-        const rawVy = (w.y - prev.wrist.y) / dtSec;
-        const safeRawVx = Number.isFinite(rawVx) ? rawVx : 0;
-        const safeRawVy = Number.isFinite(rawVy) ? rawVy : 0;
-        const prevVx = Number.isFinite(prev.vx) ? prev.vx : 0;
-        const prevVy = Number.isFinite(prev.vy) ? prev.vy : 0;
-        const vx = prevVx * 0.25 + Math.max(-4.5, Math.min(4.5, safeRawVx)) * 0.45 + kf.vx * 0.3;
-        const vy = prevVy * 0.2 + Math.max(-5.5, Math.min(5.5, safeRawVy)) * 0.45 + kf.vy * 0.35;
+        const { vx, vy } = this.computeSmoothedVelocity(prev, w, kf.vx, kf.vy, dtSec, isNewPose);
 
+        // 取消「高速直接绕过举手判定」后门：新槽位必须真举手，仅已举起态允许延续
         const raised =
           isWristRaisedNormalized(
             pair.shoulder,
@@ -1601,9 +1969,8 @@ export class VisionTracker {
             activeFraming,
             Math.abs(vy),
           ) ||
-          (isMultiScene && w.y < 0.88);
-        const movingFast = Math.abs(vy) > 0.3;
-        if (!raised && !movingFast) continue;
+          (isMultiScene && w.y < 0.88 && isLockedPose);
+        if (!raised) continue;
 
         const label = sideToLabel(slotSide, opts.mappingMode, yearIsLeft);
         prev.wrist = w;
@@ -1612,12 +1979,14 @@ export class VisionTracker {
         prev.vx = vx;
         prev.vy = vy;
         prev.lastSeenMs = nowMs;
-        prev.raised = raised || movingFast;
+        prev.raised = raised;
         prev.label = label;
         prev.slotSide = slotSide;
         prev.personIndex = p.personIndex;
         activeHandIds.add(key);
         usedScreenSlots.add(key);
+        // 新 Pose 槽位必须连续 2 帧确认才弹出 6/7
+        if (prev.seenStreak < 2) continue;
         if (pair.palm) this.posePalmHits += 1;
 
         hands.push({
@@ -1663,12 +2032,17 @@ export class VisionTracker {
       const ageMs = nowMs - rec.lastSeenMs;
       const isNearEdge =
         rec.anchor.x < 0.13 || rec.anchor.x > 0.87 || rec.anchor.y < 0.14 || rec.anchor.y > 0.84;
-      const hasRecentMotion = !isMultiScene && nowMs - rec.lastMotionHitMs <= 160;
-      const maxCoastMs = hasRecentMotion
-        ? MOTION_ASSIST_COASTING_MAX_MS
-        : isNearEdge
-          ? EDGE_COASTING_MAX_MS
-          : COASTING_MAX_MS;
+      const isExitingBottom = rec.anchor.y > 0.78 && rec.vy > 0.35;
+      const recSpeed = Math.hypot(rec.vx, rec.vy);
+      const hasRecentMotion =
+        !isMultiScene && nowMs - rec.lastMotionHitMs <= 160 && recSpeed >= 0.75;
+      const maxCoastMs = isExitingBottom
+        ? 110
+        : hasRecentMotion
+          ? MOTION_ASSIST_COASTING_MAX_MS
+          : isNearEdge
+            ? EDGE_COASTING_MAX_MS
+            : COASTING_MAX_MS;
 
       if (ageMs <= maxCoastMs && rec.raised && rec.seenStreak >= 2) {
         const lbl = sideToLabel(rec.slotSide, opts.mappingMode, yearIsLeft);
@@ -1685,6 +2059,16 @@ export class VisionTracker {
         let predWrist = predictPointWithDamping(rec.wrist, rec.vx, rec.vy, dtStep, 9, true);
         let predVx = rec.vx * decay;
         let predVy = rec.vy * decay;
+
+        // 严格人脸排除区拦截：绝不允许掉手惯性幽灵停在用户鼻口/人脸正中央！
+        const coastInFace = isPointInFaceExclusionZone(predAnchor, corr?.pose, frameFaceRegions);
+        if (coastInFace) {
+          rec.faceDwellMs += dtMs;
+          if (!rec.everLockedOutsideFace || rec.faceDwellMs > 140) {
+            this.faceRejectedCount += 1;
+            continue;
+          }
+        }
 
         const ownerCx = corr?.cx ?? 0.5;
         const ownerSw = corr?.shoulderWidth ?? 0.22;
@@ -1709,24 +2093,34 @@ export class VisionTracker {
         predAnchor.x = Math.max(minX, Math.min(maxX, predAnchor.x));
         predWrist.x = Math.max(minX, Math.min(maxX, predWrist.x));
 
+        const useVerticalPriority = Math.abs(rec.vx) <= 0.55;
         const roiRx = isMultiScene ? Math.min(0.08, ownerSw * 0.4) : 0.14;
-        const roiRy = isMultiScene ? 0.28 : 0.48;
-        const mc = this.motion.findMotionCentroid(
+        const roiRy = isMultiScene ? 0.28 : 0.3;
+        const rawMc = this.motion.findMotionCentroid(
           predAnchor,
           roiRx,
           roiRy,
           Math.max(0, minX),
           Math.min(1, maxX),
-          true,
+          useVerticalPriority,
           rec.vy,
         );
+        // 丢弃落在脸部排除区内的运动质心（阻断点头/张嘴把旧贴纸吸到脸上）
+        const mc =
+          rawMc &&
+          !isPointInFaceExclusionZone(rawMc.point, corr?.pose, frameFaceRegions)
+            ? rawMc
+            : null;
         if (mc && mc.energy > 0.12 && Number.isFinite(mc.point.x) && Number.isFinite(mc.point.y)) {
           const prevY = rec.anchor.y;
           const prevX = rec.anchor.x;
-          const pullY = Math.min(0.95, 0.62 + mc.energy * 0.35);
-          const pullX = Math.min(0.24, 0.08 + mc.energy * 0.16);
+          const pullY = Math.min(0.65, 0.38 + mc.energy * 0.28);
+          const pullX = useVerticalPriority
+            ? Math.min(0.22, 0.08 + mc.energy * 0.14)
+            : Math.min(0.48, 0.24 + mc.energy * 0.25);
           const nextX = Math.max(minX, Math.min(maxX, predAnchor.x + (mc.point.x - predAnchor.x) * pullX));
-          const nextY = predAnchor.y + (mc.point.y - predAnchor.y) * pullY;
+          const deltaY = Math.max(-0.075, Math.min(0.075, (mc.point.y - predAnchor.y) * pullY));
+          const nextY = predAnchor.y + deltaY;
           predVx = Math.max(-4.5, Math.min(4.5, (nextX - prevX) / dtStep));
           predVy = Math.max(-7.5, Math.min(7.5, (nextY - prevY) / dtStep));
           if (!Number.isFinite(predVx)) predVx = 0;
@@ -1806,9 +2200,39 @@ export class VisionTracker {
   }
 
   /**
+   * 时间无关平滑速度估计（消除 60fps 小 dtSec 差分尖峰）：
+   * 先对瞬时差分做指数低通，再与卡尔曼速度融合并限幅。
+   */
+  private computeSmoothedVelocity(
+    prev: PrevHandRecord,
+    nextWrist: Point2D,
+    kfVx: number,
+    kfVy: number,
+    dtSec: number,
+    isNew: boolean,
+  ): { vx: number; vy: number } {
+    if (isNew) {
+      return { vx: 0, vy: 0 };
+    }
+    const safeDt = Math.max(0.008, Math.min(0.15, dtSec));
+    const rawVx = (nextWrist.x - prev.wrist.x) / safeDt;
+    const rawVy = (nextWrist.y - prev.wrist.y) / safeDt;
+    const clampedVx = Math.max(-4.5, Math.min(4.5, Number.isFinite(rawVx) ? rawVx : 0));
+    const clampedVy = Math.max(-5.5, Math.min(5.5, Number.isFinite(rawVy) ? rawVy : 0));
+    const alphaV = 1 - Math.exp(-16 * safeDt);
+    const prevVx = Number.isFinite(prev.vx) ? prev.vx : 0;
+    const prevVy = Number.isFinite(prev.vy) ? prev.vy : 0;
+    const emaVx = prevVx + (clampedVx - prevVx) * alphaV;
+    const emaVy = prevVy + (clampedVy - prevVy) * alphaV;
+    const vx = Math.max(-4.5, Math.min(4.5, emaVx * 0.45 + kfVx * 0.55));
+    const vy = Math.max(-5.5, Math.min(5.5, emaVy * 0.45 + kfVy * 0.55));
+    return { vx, vy };
+  }
+
+  /**
    * 跨源切换平滑偏置吸收 + 低速微颤死区：
-   * - 在 Hand / ROI / ONNX / Pose 之间切换时，低速状态下吸收新旧中心点的瞬时静态差，杜绝阶跃跳动；
-   * - 偏置随时间指数衰减归零（约 220ms），始终平滑回到真实手掌中心；
+   * - 在 Hand / ROI / ONNX / Pose 之间切换时，全速区间都吸收瞬时静态差，杜绝阶跃抽动；
+   * - 低速衰减率 9/s（~220ms），高速衰减率 18/s（~90ms），既不跳也不滞后；
    * - 再经 applyLowSpeedDeadzone 锁死低速像素微抖，高速挥舞 100% 零延迟直通。
    */
   private stabilizeAnchor(
@@ -1825,20 +2249,21 @@ export class VisionTracker {
       return rawAnchor;
     }
 
-    const decay = Math.exp(-9 * Math.max(0.004, Math.min(0.15, dtSec)));
+    const speedNorm = Math.hypot(rec.vx, rec.vy);
+    const decayRate = speedNorm >= 1.1 ? 30 : 16;
+    const decay = Math.exp(-decayRate * Math.max(0.004, Math.min(0.15, dtSec)));
     rec.sourceOffsetX *= decay;
     rec.sourceOffsetY *= decay;
 
-    const speedNorm = Math.hypot(rec.vx, rec.vy);
-    if (source !== rec.lastSource && speedNorm < 1.1) {
+    if (source !== rec.lastSource) {
       const dx = rec.anchor.x - rawAnchor.x;
       const dy = rec.anchor.y - rawAnchor.y;
-      if (Math.hypot(dx, dy) <= 0.095) {
+      if (Math.hypot(dx, dy) <= 0.12) {
         rec.sourceOffsetX += dx;
         rec.sourceOffsetY += dy;
         const mag = Math.hypot(rec.sourceOffsetX, rec.sourceOffsetY);
-        if (mag > 0.095) {
-          const s = 0.095 / mag;
+        if (mag > 0.055) {
+          const s = 0.055 / mag;
           rec.sourceOffsetX *= s;
           rec.sourceOffsetY *= s;
         }
@@ -1850,7 +2275,72 @@ export class VisionTracker {
       x: rawAnchor.x + rec.sourceOffsetX,
       y: rawAnchor.y + rec.sourceOffsetY,
     });
-    return applyLowSpeedDeadzone(rec.anchor, aligned, speedNorm);
+    return applyLowSpeedDeadzone(rec.anchor, aligned, speedNorm, 0.006, 0.014);
+  }
+
+  private computePointsBounds(pts: Point2D[]): { x1: number; y1: number; x2: number; y2: number } {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    if (!Number.isFinite(minX)) return { x1: 0, y1: 0, x2: 0, y2: 0 };
+    return {
+      x1: Math.max(0, minX),
+      y1: Math.max(0, minY),
+      x2: Math.min(1, maxX),
+      y2: Math.min(1, maxY),
+    };
+  }
+
+  /**
+   * 判断候选点是否与 Pose 手臂链（手腕/手掌或肘->腕前臂外延）连通，
+   * 用于区分真人手部与身旁无连通的静止塑料袋/背景杂物。
+   */
+  private hasPoseArmLink(pt: Point2D, person: PersonPose | undefined): boolean {
+    if (!person) return false;
+    const radius = Math.max(0.18, person.shoulderWidth * 0.85);
+    const sides: Array<{ wrist?: Point2D; palm?: Point2D; elbow?: Point2D; vis: number }> = [
+      {
+        wrist: person.leftWrist,
+        palm: person.leftPalm,
+        elbow: person.leftElbow,
+        vis: person.leftWristVis ?? 0,
+      },
+      {
+        wrist: person.rightWrist,
+        palm: person.rightPalm,
+        elbow: person.rightElbow,
+        vis: person.rightWristVis ?? 0,
+      },
+    ];
+    for (let i = 0; i < sides.length; i++) {
+      const s = sides[i];
+      if (s.vis < 0.3) continue;
+      if (s.wrist && pointDist(pt, s.wrist) <= radius) return true;
+      if (s.palm && pointDist(pt, s.palm) <= radius) return true;
+      if (s.elbow && s.wrist) {
+        const vx = s.wrist.x - s.elbow.x;
+        const vy = s.wrist.y - s.elbow.y;
+        const len2 = vx * vx + vy * vy;
+        if (len2 > 1e-4) {
+          // 沿前臂外延至 1.45 倍长度，覆盖高速甩手或手掌前探
+          const t = Math.max(0.2, Math.min(1.45, ((pt.x - s.elbow.x) * vx + (pt.y - s.elbow.y) * vy) / len2));
+          const projX = s.elbow.x + vx * t;
+          const projY = s.elbow.y + vy * t;
+          if (Math.hypot(pt.x - projX, pt.y - projY) <= Math.max(0.1, person.shoulderWidth * 0.45)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
   }
 
   private getOrCreateRecord(
@@ -1876,6 +2366,8 @@ export class VisionTracker {
         lastMotionHitMs: 0,
         seenStreak: 0,
         outlierStreak: 0,
+        everLockedOutsideFace: false,
+        faceDwellMs: 0,
         raised: false,
         label: sideToLabel(slotSide, mappingMode, yearIsLeft),
         slotSide,
@@ -1883,8 +2375,8 @@ export class VisionTracker {
         lastSource: 'hand',
         sourceOffsetX: 0,
         sourceOffsetY: 0,
-        wristFilter: new OneEuroFilter2D(0.65, 0.14, 1.1, 1.45, 1.2),
-        anchorFilter: new OneEuroFilter2D(0.55, 0.14, 0.95, 1.45, 1.2),
+        wristFilter: new OneEuroFilter2D(1.5, 1.8, 2.0, 2.8, 2.0),
+        anchorFilter: new OneEuroFilter2D(1.4, 1.8, 1.8, 2.8, 2.0),
         angleFilter: new OneEuroFilter1D(1.0, 0.25, 1.0),
         kalman: new HandKalman2D(1.8, 8.5, 0.0012, 0.0009),
         sideVoter: new SideVoter(5),

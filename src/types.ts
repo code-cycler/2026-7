@@ -8,6 +8,10 @@ export type PerfMode = 'auto' | 'high' | 'eco';
 
 export type FramingMode = 'auto' | 'seated' | 'standing' | 'hands-only';
 
+export type DeviceProfileMode = 'auto' | 'desktop' | 'mobile';
+
+export type ResolvedDeviceProfile = 'desktop' | 'mobile';
+
 export type DetectedFraming = 'seated' | 'standing' | 'hands-only';
 
 export type NewYearPhase =
@@ -57,8 +61,12 @@ export interface PersonPose {
   shoulderWidth: number;
   /** 头部大致位置（可选） */
   nose?: Point2D;
+  /** 基于 Pose 11 个面部点估算的头脸排除框（归一化屏幕坐标） */
+  faceBox?: { x1: number; y1: number; x2: number; y2: number };
   leftWrist?: Point2D;
   rightWrist?: Point2D;
+  leftWristVis?: number;
+  rightWristVis?: number;
   leftPalm?: Point2D;
   rightPalm?: Point2D;
   leftHandAngle?: number;
@@ -156,4 +164,5 @@ export interface AppSettings {
   yearPlacement: 'left-mid' | 'left-bottom' | 'right-mid' | 'left' | 'right';
   perfMode: PerfMode;
   framingMode: FramingMode;
+  deviceProfile: DeviceProfileMode;
 }

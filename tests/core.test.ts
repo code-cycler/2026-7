@@ -5,35 +5,49 @@ import { DICTIONARIES, getTranslations } from '../src/i18n.ts';
 import { computeVideoRect } from '../src/render/renderer.ts';
 import { computeClockSnapshot, formatDurationCompact } from '../src/utils/time.ts';
 import { computeExportCanvasSize, interpolateTrackingFrames } from '../src/utils/recorder.ts';
+import {
+  detectDeviceProfile,
+  getDevicePreset,
+  resolveDeviceProfile,
+} from '../src/utils/deviceProfile.ts';
 import { WaveDetector, computeRhythmGrade } from '../src/utils/waveDetector.ts';
 import { computeLeadingEdgeCentroid } from '../src/vision/motionTracker.ts';
 import {
   applyLowLightSharpenRGBA,
+  applyRoiEdgeSharpenRGBA,
   buildGammaLut,
   computeLowLightProfile,
   computeRoiCropBox,
   mapRoiPointToNormalized,
 } from '../src/vision/lowLightEnhance.ts';
 import {
+  detectYoloxPersonPresence,
   nmsHandBoxes,
+  parseYoloxHeadFaceBoxes,
   parseYoloxPostOutput,
   rgbaToYoloxBgrFloat32,
   type OnnxHandBox,
 } from '../src/vision/onnxHandDetector.ts';
+import { SkinColorModel, rgbToYCbCr } from '../src/vision/skinModel.ts';
 import { sideToLabel } from '../src/vision/tracker.ts';
 import {
   HandKalman2D,
   OneEuroFilter1D,
   OneEuroFilter2D,
   SideVoter,
+  StaticClutterSuppressor,
   applyLowSpeedDeadzone,
   assignStablePersonIds,
   associateHandsToCorridors,
   associateHandsWithoutPose,
+  canPassFaceGate,
   clampToVisibleEdge,
+  computeBoxOverlapRatio,
   computeHandLandmarkAnchor,
+  computeHandLandmarkPcaMetrics,
   computeOnnxBoxAnchor,
   computePersonCorridors,
+  computePoseFaceBox,
   computePosePalmAnchor,
   dedupeHandsSpatial,
   dedupeRawHandCandidates,
@@ -42,11 +56,14 @@ import {
   inferSideWithSpatialFallback,
   isActiveForegroundPerson,
   isOutlierJump,
+  isPointInFaceExclusionZone,
   isValidHandGeometry,
+  isValidOnnxHandBox,
   isWristRaisedNormalized,
   matchHandsToPoses,
   predictPointWithDamping,
   screenSideToLabel,
+  shouldAllowOnnxBoxWithoutPerson,
   synthesizeVirtualPersonsFromUnmatchedHands,
   type SlotTrackSnapshot,
 } from '../src/vision/trackingMath.ts';
@@ -363,10 +380,27 @@ test('screenSideToLabel defaults hand near 202 (screen-left) to 6', () => {
 test('isValidHandGeometry rejects implausibly tiny or huge false positives', () => {
   const makeHandLm = (palmLen: number, palmWidth: number) => {
     const arr = new Array(21).fill(null).map(() => ({ x: 0.5, y: 0.5 }));
-    arr[0] = { x: 0.5, y: 0.6 };
-    arr[9] = { x: 0.5, y: 0.6 - palmLen };
-    arr[5] = { x: 0.5 - palmWidth * 0.5, y: 0.6 - palmLen };
-    arr[17] = { x: 0.5 + palmWidth * 0.5, y: 0.6 - palmLen };
+    const wristY = 0.6;
+    const mcpY = wristY - palmLen;
+    arr[0] = { x: 0.5, y: wristY };
+    arr[5] = { x: 0.5 - palmWidth * 0.5, y: mcpY };
+    arr[9] = { x: 0.5, y: mcpY };
+    arr[13] = { x: 0.5 + palmWidth * 0.25, y: mcpY + palmLen * 0.05 };
+    arr[17] = { x: 0.5 + palmWidth * 0.5, y: mcpY + palmLen * 0.1 };
+    const fingerXs = [
+      0.5 - palmWidth * 0.5,
+      0.5,
+      0.5 + palmWidth * 0.25,
+      0.5 + palmWidth * 0.5,
+    ];
+    const bases = [5, 9, 13, 17];
+    for (let f = 0; f < 4; f++) {
+      const bx = fingerXs[f];
+      const by = arr[bases[f]].y;
+      arr[bases[f] + 1] = { x: bx, y: by - palmLen * 0.28 };
+      arr[bases[f] + 2] = { x: bx, y: by - palmLen * 0.52 };
+      arr[bases[f] + 3] = { x: bx, y: by - palmLen * 0.72 };
+    }
     return arr;
   };
   assert.equal(isValidHandGeometry(makeHandLm(0.12, 0.09)), true);
@@ -817,10 +851,20 @@ test('isValidHandGeometry accepts side-profile hands while rejecting tiny noise 
   const sideHand = Array.from({ length: 21 }, () => ({ x: 0.5, y: 0.55 }));
   sideHand[0] = { x: 0.5, y: 0.65 };
   sideHand[5] = { x: 0.496, y: 0.56 };
-  sideHand[9] = { x: 0.5, y: 0.55 };
-  sideHand[17] = { x: 0.504, y: 0.56 };
+  sideHand[6] = { x: 0.502, y: 0.52 };
+  sideHand[7] = { x: 0.507, y: 0.48 };
   sideHand[8] = { x: 0.512, y: 0.44 };
+  sideHand[9] = { x: 0.5, y: 0.55 };
+  sideHand[10] = { x: 0.504, y: 0.5 };
+  sideHand[11] = { x: 0.507, y: 0.46 };
   sideHand[12] = { x: 0.51, y: 0.42 };
+  sideHand[13] = { x: 0.5, y: 0.56 };
+  sideHand[14] = { x: 0.502, y: 0.52 };
+  sideHand[15] = { x: 0.504, y: 0.48 };
+  sideHand[16] = { x: 0.506, y: 0.45 };
+  sideHand[17] = { x: 0.504, y: 0.56 };
+  sideHand[18] = { x: 0.501, y: 0.53 };
+  sideHand[19] = { x: 0.498, y: 0.5 };
   sideHand[20] = { x: 0.495, y: 0.48 };
   assert.equal(isValidHandGeometry(sideHand), true);
 
@@ -884,40 +928,56 @@ test('HandKalman2D tracks fast vertical reversal smoothly and coasts without NaN
   assert.ok(Number.isFinite(safe.x) && Number.isFinite(safe.y) && Number.isFinite(safe.vy));
 });
 
-test('computeLowLightProfile avoids overexposing bright scenes while keeping ROI boost active', () => {
+test('computeLowLightProfile disables dark brightening while keeping neutral ROI edge sharpen', () => {
   const bright = computeLowLightProfile(165);
   const indoor = computeLowLightProfile(100);
   const dark = computeLowLightProfile(45);
-  // 正常光照不触发全图 CSS 滤镜过曝，但 ROI 局部 Gamma 与锐化保持开启
-  assert.equal(bright.cssFilter, 'none');
-  assert.ok(bright.gamma < 0.9 && bright.sharpen >= 0.2);
-  // 暗光下逐步增强全图提亮与 ROI 锐化
-  assert.ok(indoor.brightness > bright.brightness && dark.brightness > indoor.brightness);
-  assert.ok(dark.gamma < indoor.gamma && indoor.gamma < bright.gamma);
-  assert.ok(dark.sharpen > indoor.sharpen);
-  assert.match(dark.cssFilter, /^brightness\(.+\) contrast\(.+\) saturate\(.+\)$/);
+  for (const p of [bright, indoor, dark]) {
+    assert.equal(p.cssFilter, 'none');
+    assert.equal(p.brightness, 1);
+    assert.equal(p.contrast, 1);
+    assert.equal(p.saturate, 1);
+    assert.equal(p.gamma, 1);
+    assert.ok(p.sharpen >= 0.2 && p.sharpen <= 0.3);
+  }
 });
 
-test('applyLowLightSharpenRGBA brightens dark pixels and stays clamped within 0..255', () => {
+test('applyRoiEdgeSharpenRGBA sharpens edges without brightening uniform dark pixels', () => {
   const w = 4;
   const h = 4;
-  const data = new Uint8ClampedArray(w * h * 4);
+  // 纯暗平色区域：锐化后平均值与像素值都必须保持不变（零暗部提亮）
+  const flat = new Uint8ClampedArray(w * h * 4);
   for (let i = 0; i < w * h; i++) {
-    data[i * 4] = i % 2 === 0 ? 40 : 250;
-    data[i * 4 + 1] = 40;
-    data[i * 4 + 2] = 40;
-    data[i * 4 + 3] = 255;
+    flat[i * 4] = 40;
+    flat[i * 4 + 1] = 40;
+    flat[i * 4 + 2] = 40;
+    flat[i * 4 + 3] = 255;
+  }
+  applyRoiEdgeSharpenRGBA(flat, w, h, 0.24);
+  assert.equal(flat[0], 40);
+  assert.equal(flat[(1 * w + 1) * 4], 40);
+
+  // 含边缘区域：内部边界像素增强对比，同时整体范围合法且兼容函数也不做 Gamma 提亮
+  const edge = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = (y * w + x) * 4;
+      const v = x >= 2 ? 120 : 40;
+      edge[idx] = v;
+      edge[idx + 1] = v;
+      edge[idx + 2] = v;
+      edge[idx + 3] = 255;
+    }
   }
   const lut = buildGammaLut(0.6);
-  applyLowLightSharpenRGBA(data, w, h, lut, 0.5);
-  // 边缘像素（下标 0）直接经过 Gamma 提亮，应明显大于 40
-  assert.ok(data[0] > 70, `Expected gamma-lifted pixel > 70, got ${data[0]}`);
-  // 所有通道值保持在合法 0..255
-  for (let i = 0; i < data.length; i++) {
-    assert.ok(data[i] >= 0 && data[i] <= 255);
+  applyLowLightSharpenRGBA(edge, w, h, lut, 0.4);
+  assert.equal(edge[0], 40, 'Edge pixel should stay 40 (no gamma brightening)');
+  assert.ok(edge[(1 * w + 2) * 4] > 120, 'Bright edge should sharpen upward');
+  assert.ok(edge[(1 * w + 1) * 4] < 40, 'Dark edge should sharpen downward');
+  for (let i = 0; i < edge.length; i++) {
+    assert.ok(edge[i] >= 0 && edge[i] <= 255);
   }
-  // Alpha 不变
-  assert.equal(data[3], 255);
+  assert.equal(edge[3], 255);
 });
 
 test('computeRoiCropBox and mapRoiPointToNormalized round-trip accurately for mirror on and off', () => {
@@ -1023,10 +1083,23 @@ test('applyLowSpeedDeadzone suppresses tiny jitter at low speed and passes fast 
   const micro = applyLowSpeedDeadzone(prev, { x: 0.503, y: 0.504 }, 0.15);
   assert.ok(Math.hypot(micro.x - prev.x, micro.y - prev.y) < 0.0008);
 
-  // 高速大幅位移（speedNorm >= 0.75）：100% 零延迟直通
+  // 中高速位移（speedNorm >= 0.48）：100% 零延迟直通，起手不发黏
   const fastTarget = { x: 0.503, y: 0.504 };
+  assert.deepEqual(applyLowSpeedDeadzone(prev, fastTarget, 0.5), fastTarget);
   const fastOut = applyLowSpeedDeadzone(prev, fastTarget, 1.2);
   assert.deepEqual(fastOut, fastTarget);
+
+  // 底边近景掌心高于手腕出画边时，按较高点判定举手不误隐
+  const raisedNearBottom = isWristRaisedNormalized(
+    undefined,
+    undefined,
+    { x: 0.25, y: Math.min(0.92, 1.01) },
+    0.4,
+    false,
+    'hands-only',
+    0,
+  );
+  assert.equal(raisedNearBottom, true);
 
   // 过渡带连续单调（不跳变）
   const midLow = applyLowSpeedDeadzone(prev, { x: 0.512, y: 0.5 }, 0.1);
@@ -1049,4 +1122,346 @@ test('tuned OneEuroFilter2D holds steady against low-speed jitter while tracking
     last = f.filter({ x: 0.5, y: 0.2 }, i * 33);
   }
   assert.ok(last.y < 0.26, `Expected fast vertical follow < 0.26, got ${last.y}`);
+});
+
+test('detectDeviceProfile defaults to desktop and downscales mobile presets', () => {
+  const macDesktop = detectDeviceProfile({
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0',
+    screenWidth: 1440,
+    screenHeight: 900,
+    hasCoarsePointer: false,
+    maxTouchPoints: 0,
+  });
+  assert.equal(macDesktop, 'desktop');
+
+  // 触屏笔记本（宽屏 + Windows UA）不应被误判成手机
+  const touchLaptop = detectDeviceProfile({
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0',
+    screenWidth: 1536,
+    screenHeight: 1024,
+    hasCoarsePointer: true,
+    maxTouchPoints: 10,
+  });
+  assert.equal(touchLaptop, 'desktop');
+
+  const iphone = detectDeviceProfile({
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148',
+    screenWidth: 390,
+    screenHeight: 844,
+    hasCoarsePointer: true,
+    maxTouchPoints: 5,
+  });
+  assert.equal(iphone, 'mobile');
+
+  const desktopPreset = getDevicePreset(resolveDeviceProfile('auto', macDesktop));
+  const mobilePreset = getDevicePreset(resolveDeviceProfile('auto', iphone));
+  assert.equal(desktopPreset.cameraFpsIdeal, 60);
+  assert.equal(desktopPreset.enableOnnx, true);
+  assert.equal(desktopPreset.enableRoiRescue, true);
+  assert.ok(mobilePreset.cameraWidth < desktopPreset.cameraWidth);
+  assert.equal(mobilePreset.cameraFpsIdeal, 30);
+  assert.equal(mobilePreset.maxDpr, 1.0);
+  assert.equal(mobilePreset.enableOnnx, false);
+  assert.equal(mobilePreset.enableRoiRescue, false);
+  assert.equal(mobilePreset.defaultLowFx, true);
+  assert.equal(resolveDeviceProfile('mobile', 'desktop'), 'mobile');
+});
+
+test('isWristRaisedNormalized rejects lowered hands in typical desktop seated posture', () => {
+  const shoulder = { x: 0.4, y: 0.5 };
+  const sw = 0.36;
+  // 桌下垂手 y = 0.80 > 0.5 + 0.36 * 0.48 = 0.6728 → 拒识
+  assert.equal(isWristRaisedNormalized(shoulder, undefined, { x: 0.38, y: 0.8 }, sw, false, 'seated', 0), false);
+  // 举到胸肩前 y = 0.56 < 0.6728 → 触发
+  assert.equal(isWristRaisedNormalized(shoulder, undefined, { x: 0.38, y: 0.56 }, sw, false, 'seated', 0), true);
+  // 已锁定举起态维持更宽（0.5 + 0.36 * 0.68 = 0.7448）
+  assert.equal(isWristRaisedNormalized(shoulder, undefined, { x: 0.38, y: 0.72 }, sw, true, 'seated', 0), true);
+  assert.equal(isWristRaisedNormalized(shoulder, undefined, { x: 0.38, y: 0.82 }, sw, true, 'seated', 0), false);
+});
+
+test('isPointInFaceExclusionZone and isValidOnnxHandBox block common false positives', () => {
+  const person: PersonPose = {
+    personIndex: 0,
+    landmarks: [],
+    shoulderWidth: 0.34,
+    nose: { x: 0.5, y: 0.35 },
+  };
+  assert.equal(isPointInFaceExclusionZone({ x: 0.51, y: 0.36 }, person), true);
+  assert.equal(isPointInFaceExclusionZone({ x: 0.25, y: 0.48 }, person), false);
+
+  assert.equal(isValidOnnxHandBox({ x1: 0.2, y1: 0.3, x2: 0.34, y2: 0.48, cx: 0.27, cy: 0.39 }), true);
+  // 极小背景噪点
+  assert.equal(isValidOnnxHandBox({ x1: 0.2, y1: 0.3, x2: 0.22, y2: 0.32, cx: 0.21, cy: 0.31 }), false);
+  // 巨大半屏误框
+  assert.equal(isValidOnnxHandBox({ x1: 0.1, y1: 0.1, x2: 0.72, y2: 0.6, cx: 0.41, cy: 0.35 }), false);
+  // 极端细长条框
+  assert.equal(isValidOnnxHandBox({ x1: 0.2, y1: 0.2, x2: 0.24, y2: 0.55, cx: 0.22, cy: 0.375 }), false);
+});
+
+test('60fps high-speed noisy wave stays smooth without spike amplification', () => {
+  const filter = new OneEuroFilter2D(0.55, 0.14, 0.95, 0.95, 1.4);
+  const kalman = new HandKalman2D(1.8, 8.5, 0.0012, 0.0009);
+  const rawYs: number[] = [];
+  const smoothYs: number[] = [];
+  const dtSec = 1 / 60;
+
+  for (let i = 0; i < 120; i++) {
+    const tMs = i * (1000 / 60);
+    const trueY = 0.5 + Math.sin(i * dtSec * Math.PI * 2 * 2.5) * 0.22;
+    const noise = i % 2 === 0 ? 0.015 : -0.015;
+    const measY = trueY + noise;
+    rawYs.push(measY);
+
+    if (i === 0) {
+      kalman.reset(0.5, measY, 0, 0);
+    } else {
+      kalman.predict(dtSec, true);
+    }
+    kalman.update(0.5, measY, 0.6);
+    smoothYs.push(filter.filter({ x: 0.5, y: measY }, tMs).y);
+  }
+
+  let rawJerk = 0;
+  let smoothJerk = 0;
+  for (let i = 2; i < 120; i++) {
+    rawJerk += Math.abs((rawYs[i] - rawYs[i - 1]) - (rawYs[i - 1] - rawYs[i - 2]));
+    smoothJerk += Math.abs((smoothYs[i] - smoothYs[i - 1]) - (smoothYs[i - 1] - smoothYs[i - 2]));
+  }
+  assert.ok(
+    smoothJerk < rawJerk * 0.5,
+    `Expected smoothJerk (${smoothJerk.toFixed(3)}) < 50% of rawJerk (${rawJerk.toFixed(3)})`,
+  );
+});
+
+test('detectYoloxPersonPresence identifies Body/Head/Face and ignores empty background', () => {
+  // 只有 Hand(3) 没有 Body(0)/Head(1)/Face(2)
+  const handOnly = new Float32Array([0, 3, 0.72, 220, 10, 290, 90]);
+  assert.equal(detectYoloxPersonPresence(handOnly, 0.35), false);
+
+  // 包含 Face(2) 高分检测
+  const withFace = new Float32Array([
+    0, 3, 0.65, 80, 120, 140, 200,
+    0, 2, 0.58, 120, 60, 180, 140,
+  ]);
+  assert.equal(detectYoloxPersonPresence(withFace, 0.35), true);
+
+  // 低分 Body(0) 噪点忽略
+  const lowBody = new Float32Array([0, 0, 0.2, 10, 10, 200, 300]);
+  assert.equal(detectYoloxPersonPresence(lowBody, 0.35), false);
+});
+
+test('shouldAllowOnnxBoxWithoutPerson blocks static empty-room bag while keeping closeup hands', () => {
+  // 空房间右上角静止塑料袋：无人、无 MediaPipe 手、无运动 → 100% 拦截
+  assert.equal(
+    shouldAllowOnnxBoxWithoutPerson({
+      isLockedTrack: false,
+      hasActiveMediaPipeHand: false,
+      boxScore: 0.72,
+      motionEnergy: 0.01,
+      boxCy: 0.09,
+      hasOnnxPerson: false,
+    }),
+    false,
+  );
+
+  // 03 仅双手近景：另一只手已由 MediaPipe 确认 → 放行
+  assert.equal(
+    shouldAllowOnnxBoxWithoutPerson({
+      isLockedTrack: false,
+      hasActiveMediaPipeHand: true,
+      boxScore: 0.45,
+      motionEnergy: 0.02,
+      boxCy: 0.55,
+      hasOnnxPerson: false,
+    }),
+    true,
+  );
+
+  // 纯双手入镜挥舞（有真实运动 + 非顶边）→ 放行
+  assert.equal(
+    shouldAllowOnnxBoxWithoutPerson({
+      isLockedTrack: false,
+      hasActiveMediaPipeHand: false,
+      boxScore: 0.55,
+      motionEnergy: 0.14,
+      boxCy: 0.52,
+      hasOnnxPerson: false,
+    }),
+    true,
+  );
+});
+
+test('parseYoloxHeadFaceBoxes parses Head/Face boxes with mirror flip and NMS', () => {
+  const raw = new Float32Array([
+    // Head(1) 高分 + 重叠低分
+    0, 1, 0.82, 64, 32, 160, 160,
+    0, 1, 0.55, 66, 34, 158, 158,
+    // Face(2)
+    0, 2, 0.74, 80, 64, 144, 144,
+    // Hand(3) 忽略
+    0, 3, 0.9, 20, 80, 60, 140,
+    // 低分 Head 忽略
+    0, 1, 0.12, 200, 20, 280, 100,
+  ]);
+  const unmirrored = parseYoloxHeadFaceBoxes(raw, 320, 320, false, 0.3);
+  assert.equal(unmirrored.length, 2);
+  const head = unmirrored.find((b) => b.kind === 'head')!;
+  const face = unmirrored.find((b) => b.kind === 'face')!;
+  assert.ok(Math.abs(head.x1 - 64 / 320) < 1e-5);
+  assert.ok(Math.abs(face.cx - 112 / 320) < 1e-5);
+
+  const mirrored = parseYoloxHeadFaceBoxes(raw, 320, 320, true, 0.3);
+  const mFace = mirrored.find((b) => b.kind === 'face')!;
+  assert.ok(Math.abs(mFace.cx - (1 - 112 / 320)) < 1e-5);
+});
+
+test('computePoseFaceBox and canPassFaceGate block face spawns while allowing locked swipe-across', () => {
+  const faceLms = [
+    { x: 0.5, y: 0.3 },
+    { x: 0.46, y: 0.27 },
+    { x: 0.54, y: 0.27 },
+    { x: 0.44, y: 0.29 },
+    { x: 0.56, y: 0.29 },
+  ];
+  const fbox = computePoseFaceBox(faceLms, 0.26, { x: 0.5, y: 0.3 });
+  assert.ok(fbox && fbox.y1 < 0.27 && fbox.y2 > 0.3 && fbox.x1 < 0.44 && fbox.x2 > 0.56);
+  const overlap = computeBoxOverlapRatio(
+    { x1: 0.46, y1: 0.25, x2: 0.54, y2: 0.315 },
+    fbox!,
+  );
+  assert.ok(overlap > 0.9);
+
+  // 未曾在脸外锁定的新手：在脸区一律拦死
+  assert.equal(
+    canPassFaceGate({
+      inFace: true,
+      everLockedOutsideFace: false,
+      handSpeed: 2.0,
+      hasArmLink: true,
+      dwellInFaceMs: 0,
+    }),
+    false,
+  );
+  // 已在脸外锁定并挥动经过脸前（450ms 内）：允许穿过
+  assert.equal(
+    canPassFaceGate({
+      inFace: true,
+      everLockedOutsideFace: true,
+      handSpeed: 0.8,
+      hasArmLink: false,
+      dwellInFaceMs: 120,
+    }),
+    true,
+  );
+  // 在脸区停留过久：拦截避免锁死在脸上
+  assert.equal(
+    canPassFaceGate({
+      inFace: true,
+      everLockedOutsideFace: true,
+      handSpeed: 0.8,
+      hasArmLink: true,
+      dwellInFaceMs: 520,
+    }),
+    false,
+  );
+});
+
+test('computeHandLandmarkPcaMetrics validates normal/side hands and rejects collapsed or exploded fakes', () => {
+  // 构造健康 21 点手掌
+  const makeGoodHand = (scaleX = 1) => {
+    const base = [
+      { x: 0.5, y: 0.7 },
+      { x: 0.47, y: 0.66 }, { x: 0.44, y: 0.62 }, { x: 0.42, y: 0.58 }, { x: 0.41, y: 0.54 },
+      { x: 0.47, y: 0.56 }, { x: 0.46, y: 0.5 }, { x: 0.46, y: 0.45 }, { x: 0.46, y: 0.41 },
+      { x: 0.5, y: 0.55 }, { x: 0.5, y: 0.48 }, { x: 0.5, y: 0.43 }, { x: 0.5, y: 0.39 },
+      { x: 0.53, y: 0.56 }, { x: 0.53, y: 0.5 }, { x: 0.53, y: 0.45 }, { x: 0.53, y: 0.42 },
+      { x: 0.56, y: 0.59 }, { x: 0.57, y: 0.54 }, { x: 0.58, y: 0.5 }, { x: 0.58, y: 0.47 },
+    ];
+    return base.map((p) => ({ x: 0.5 + (p.x - 0.5) * scaleX, y: p.y }));
+  };
+  const good = computeHandLandmarkPcaMetrics(makeGoodHand(1));
+  assert.ok(good.validBoneTopology);
+  assert.ok(good.sigma1 > 0.011 && good.sigma2 > 0.0022 && good.elongation <= 6.8);
+
+  const sideHand = computeHandLandmarkPcaMetrics(makeGoodHand(0.42));
+  assert.ok(sideHand.validBoneTopology);
+  assert.ok(sideHand.elongation <= 6.8);
+
+  // 炸裂假骨架（单段骨长暴涨）
+  const exploded = makeGoodHand(1);
+  exploded[8] = { x: 0.46, y: 0.02 };
+  assert.equal(computeHandLandmarkPcaMetrics(exploded).validBoneTopology, false);
+
+  // 坍缩在褶皱上的点团（正常掌长但指链过短）
+  const stubbed = makeGoodHand(1);
+  for (const base of [5, 9, 13, 17]) {
+    stubbed[base + 1] = { x: stubbed[base].x, y: stubbed[base].y - 0.005 };
+    stubbed[base + 2] = { x: stubbed[base].x, y: stubbed[base].y - 0.01 };
+    stubbed[base + 3] = { x: stubbed[base].x, y: stubbed[base].y - 0.015 };
+  }
+  assert.equal(computeHandLandmarkPcaMetrics(stubbed).validBoneTopology, false);
+  assert.equal(isValidHandGeometry(stubbed), false);
+});
+
+test('SkinColorModel calibrates from face pixels, accepts skin hands, rejects plastic bags, and falls back when uncalibrated', () => {
+  const w = 20;
+  const h = 20;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  const paintRect = (x0: number, y0: number, x1: number, y1: number, r: number, g: number, b: number) => {
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        const p = (y * w + x) * 4;
+        rgba[p] = r;
+        rgba[p + 1] = g;
+        rgba[p + 2] = b;
+        rgba[p + 3] = 255;
+      }
+    }
+  };
+  // 默认背景：浅灰白墙/塑料袋
+  paintRect(0, 0, w, h, 232, 234, 235);
+  // 人脸区域：暖肤色
+  paintRect(4, 2, 12, 10, 212, 162, 132);
+  // 真手区域：同肤色稍暗
+  paintRect(2, 12, 8, 18, 186, 138, 112);
+  // 蓝色塑料袋
+  paintRect(13, 12, 19, 18, 60, 110, 220);
+
+  const grid = { width: w, height: h, rgba };
+  const model = new SkinColorModel();
+  // 未校准时返回 calibrated: false（安全放行纯双手特写）
+  const uncal = model.evaluateRegion(grid, { x1: 0.65, y1: 0.6, x2: 0.95, y2: 0.9 }, 100);
+  assert.equal(uncal.calibrated, false);
+
+  const ycc = rgbToYCbCr(212, 162, 132);
+  assert.ok(ycc.cb < 128 && ycc.cr > 128);
+
+  model.updateFromFaceBoxes(grid, [{ x1: 0.2, y1: 0.1, x2: 0.6, y2: 0.5 }], 100);
+  assert.equal(model.isCalibrated(100), true);
+
+  const handMetrics = model.evaluateRegion(grid, { x1: 0.1, y1: 0.6, x2: 0.4, y2: 0.9 }, 120);
+  const whiteBag = model.evaluateRegion(grid, { x1: 0.65, y1: 0.1, x2: 0.95, y2: 0.4 }, 120);
+  const blueBag = model.evaluateRegion(grid, { x1: 0.65, y1: 0.6, x2: 0.95, y2: 0.9 }, 120);
+
+  assert.ok(handMetrics.skinRatio > 0.8, `Expected hand skinRatio > 0.8, got ${handMetrics.skinRatio}`);
+  assert.ok(whiteBag.skinRatio < 0.08 && whiteBag.achromaticRatio > 0.8);
+  assert.ok(blueBag.skinRatio < 0.08);
+  // 超时 3500ms 自动退回未校准
+  assert.equal(model.isCalibrated(4000), false);
+});
+
+test('StaticClutterSuppressor suppresses static objects while sparing arm-linked or moving hands', () => {
+  const sup = new StaticClutterSuppressor();
+  const bagPt = { x: 0.82, y: 0.22 };
+  // 静止累计 >= 260ms → 抑制
+  assert.equal(sup.observeAndCheck(bagPt, 100, 100, 0.01, false, false), false);
+  assert.equal(sup.observeAndCheck(bagPt, 100, 200, 0.01, false, false), false);
+  assert.equal(sup.observeAndCheck(bagPt, 100, 300, 0.01, false, false), true);
+  // 低微抖动依然保持抑制
+  assert.equal(sup.observeAndCheck(bagPt, 50, 350, 0.08, false, false), true);
+  // 真手出现明显运动 (>= 0.14) 立即解除
+  assert.equal(sup.observeAndCheck(bagPt, 50, 400, 0.22, false, false), false);
+
+  // 手臂连通时永远不抑制
+  assert.equal(sup.observeAndCheck(bagPt, 400, 500, 0.0, true, false), false);
 });

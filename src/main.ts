@@ -18,13 +18,19 @@ import {
   interpolateTrackingFrames,
   type CachedTrackSample,
 } from './utils/recorder.ts';
+import {
+  detectDeviceProfile,
+  getDevicePreset,
+  resolveDeviceProfile,
+  type DevicePreset,
+} from './utils/deviceProfile.ts';
 import { computeClockSnapshot, type SimulationState } from './utils/time.ts';
 import { WaveDetector } from './utils/waveDetector.ts';
 import { DemoTracker } from './vision/demoTracker.ts';
 import { VisionTracker } from './vision/tracker.ts';
 
-const SETTINGS_KEY = 'six-seven-settings-v4';
-const PREV_SETTINGS_KEY = 'six-seven-settings-v3';
+const SETTINGS_KEY = 'six-seven-settings-v5';
+const PREV_SETTINGS_KEY = 'six-seven-settings-v4';
 
 const DEFAULT_SETTINGS: AppSettings = {
   themeId: 'cyber-lime',
@@ -34,7 +40,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   useCustomColors: false,
   filterMode: 'dark-neon',
   mappingMode: 'near-202-6', // 默认：靠近 202（屏左）的手表示 6
-  mirror: true,
+  mirror: true, // 默认电脑场景开启镜像
   stickerScale: 1.05,
   showSkeleton: false, // 默认隐藏肢体框架，画面更干净突出 6/7 贴纸
   showTrails: true,
@@ -46,6 +52,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   yearPlacement: 'left-mid',
   perfMode: 'auto',
   framingMode: 'auto',
+  deviceProfile: 'auto', // 自动分端：默认电脑高帧，手机自动降画质省电
 };
 
 function loadSettings(): AppSettings {
@@ -55,14 +62,15 @@ function loadSettings(): AppSettings {
       const parsed = JSON.parse(raw) as Partial<AppSettings>;
       return { ...DEFAULT_SETTINGS, ...parsed, hideUi: false, simulateMode: 'auto' };
     }
-    // 平滑迁移旧版样式偏好，但 maxPeople 升级为新默认「1 人精追模式」
+    // 平滑迁移旧版样式偏好，默认启用镜像与自动设备档位（电脑默认高帧 / 手机自动降画质）
     const prevRaw = localStorage.getItem(PREV_SETTINGS_KEY);
     if (prevRaw) {
       const prev = JSON.parse(prevRaw) as Partial<AppSettings>;
       return {
         ...DEFAULT_SETTINGS,
         ...prev,
-        maxPeople: 1,
+        mirror: true,
+        deviceProfile: 'auto',
         hideUi: false,
         simulateMode: 'auto',
       };
@@ -264,6 +272,14 @@ function createAppMarkup(t: Translations): string {
               </div>
             </div>
             <div class="control-row">
+              <span id="lbl-device-profile">${t.deviceProfileLabel}</span>
+              <div class="chip-grid">
+                <button class="chip-btn" data-device="auto" type="button">${t.deviceAuto}</button>
+                <button class="chip-btn" data-device="desktop" type="button">${t.deviceDesktop}</button>
+                <button class="chip-btn" data-device="mobile" type="button">${t.deviceMobile}</button>
+              </div>
+            </div>
+            <div class="control-row">
               <span id="lbl-perf-mode">${t.perfModeLabel}</span>
               <div class="chip-grid">
                 <button class="chip-btn" data-perf="auto" type="button">${t.perfAuto}</button>
@@ -353,6 +369,16 @@ class SixSevenApp {
   private exportMediaSource: MediaElementAudioSourceNode | null = null;
   private exportAudioDest: MediaStreamAudioDestinationNode | null = null;
   // 性能监控与 DOM 节流状态
+  private detectedDevice = detectDeviceProfile({
+    userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+    screenWidth: typeof window !== 'undefined' ? window.screen.width : 1280,
+    screenHeight: typeof window !== 'undefined' ? window.screen.height : 720,
+    hasCoarsePointer:
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(pointer: coarse)').matches
+        : false,
+    maxTouchPoints: typeof navigator !== 'undefined' ? navigator.maxTouchPoints ?? 0 : 0,
+  });
   private autoLowFx = false;
   private perfSampleCount = 0;
   private perfSampleStartMs = 0;
@@ -375,9 +401,19 @@ class SixSevenApp {
   private dbgLastStatus = '';
   private dbgLastFraming = '';
   private dbgPrevAnchors = new Map<string, { x: number; y: number }>();
+  private dbgPrevDeltas = new Map<string, { dx: number; dy: number }>();
+  private dbgHandLifetimes = new Map<string, number>();
+  private dbgGhostBurstCount = 0;
   private dbgLowSpeedJitterSum = 0;
   private dbgLowSpeedJitterCount = 0;
+  private dbgHighSpeedJitterSum = 0;
+  private dbgHighSpeedJitterCount = 0;
   private dbgLastExport: Record<string, unknown> | null = null;
+
+  private getActiveDevicePreset(): DevicePreset {
+    const resolved = resolveDeviceProfile(this.settings.deviceProfile, this.detectedDevice);
+    return getDevicePreset(resolved);
+  }
   private cachedPalette = resolvePalette(
     DEFAULT_SETTINGS.themeId,
     DEFAULT_SETTINGS.useCustomColors,
@@ -533,6 +569,16 @@ class SixSevenApp {
       const k = b.dataset.framing;
       if (k && framingLabels[k]) b.textContent = framingLabels[k];
     });
+    setText('lbl-device-profile', t.deviceProfileLabel);
+    const deviceLabels: Record<string, string> = {
+      auto: t.deviceAuto,
+      desktop: t.deviceDesktop,
+      mobile: t.deviceMobile,
+    };
+    this.drawer.querySelectorAll<HTMLButtonElement>('[data-device]').forEach((b) => {
+      const k = b.dataset.device;
+      if (k && deviceLabels[k]) b.textContent = deviceLabels[k];
+    });
     setText('lbl-perf-mode', t.perfModeLabel);
     const perfLabels: Record<string, string> = {
       auto: t.perfAuto,
@@ -541,6 +587,9 @@ class SixSevenApp {
     };
     this.drawer.querySelectorAll<HTMLButtonElement>('[data-framing]').forEach((b) => {
       b.classList.toggle('active', b.dataset.framing === this.settings.framingMode);
+    });
+    this.drawer.querySelectorAll<HTMLButtonElement>('[data-device]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.device === this.settings.deviceProfile);
     });
     this.drawer.querySelectorAll<HTMLButtonElement>('[data-perf]').forEach((b) => {
       const k = b.dataset.perf;
@@ -868,6 +917,21 @@ class SixSevenApp {
       });
     });
 
+    this.drawer.querySelectorAll<HTMLButtonElement>('[data-device]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.device as AppSettings['deviceProfile'];
+        if (!mode || this.settings.deviceProfile === mode) return;
+        this.settings.deviceProfile = mode;
+        const preset = this.getActiveDevicePreset();
+        this.autoLowFx = this.settings.perfMode === 'auto' ? preset.defaultLowFx : this.settings.perfMode === 'eco';
+        saveSettings(this.settings);
+        this.applyPerfBudget();
+        this.handleResize();
+        this.syncUiFromSettings();
+        this.showToast(this.t.toastSwitchDevice(mode));
+      });
+    });
+
     this.drawer.querySelectorAll<HTMLButtonElement>('[data-perf]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const mode = btn.dataset.perf as AppSettings['perfMode'];
@@ -926,6 +990,7 @@ class SixSevenApp {
         this.settings.maxPeople = count;
         saveSettings(this.settings);
         this.syncUiFromSettings();
+        const preset = this.getActiveDevicePreset();
         if (this.mode === 'camera' || this.mode === 'video') {
           this.showToast(this.t.toastSwitchPeople(count));
           void this.vision.init(
@@ -940,6 +1005,7 @@ class SixSevenApp {
               ready: this.t.visionReady,
               failedPrefix: this.t.visionFailedPrefix,
             },
+            this.mode === 'video' ? true : preset.enableOnnx,
           );
         }
       });
@@ -1086,14 +1152,14 @@ class SixSevenApp {
         this.syncUiFromSettings();
       }
       this.statusText.textContent = this.t.requestingCamera;
-      const isMobile = window.innerWidth <= 768 || navigator.maxTouchPoints > 0;
+      const preset = this.getActiveDevicePreset();
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: false,
         video: {
           facingMode: 'user',
-          width: { ideal: isMobile ? 960 : 1280 },
-          height: { ideal: isMobile ? 540 : 720 },
-          frameRate: { ideal: 30, max: 60 },
+          width: { ideal: preset.cameraWidth },
+          height: { ideal: preset.cameraHeight },
+          frameRate: { ideal: preset.cameraFpsIdeal, max: preset.cameraFpsMax },
         },
       });
       this.mediaStream = stream;
@@ -1103,7 +1169,7 @@ class SixSevenApp {
       await this.video.play();
 
       this.mode = 'camera';
-      this.autoLowFx = false;
+      this.autoLowFx = this.settings.perfMode === 'auto' ? preset.defaultLowFx : this.settings.perfMode === 'eco';
       this.vision.resetTrackingState();
       this.renderer.resetStickers();
       this.resetDebugStats();
@@ -1126,6 +1192,7 @@ class SixSevenApp {
           ready: this.t.visionReady,
           failedPrefix: this.t.visionFailedPrefix,
         },
+        preset.enableOnnx,
       );
       this.showToast(this.t.cameraReadyToast);
     } catch (err) {
@@ -1696,17 +1763,18 @@ class SixSevenApp {
     if (this.mode === 'video' || this.exportingVideo) return false;
     if (this.settings.perfMode === 'eco') return true;
     if (this.settings.perfMode === 'high') return false;
-    return this.autoLowFx;
+    return this.autoLowFx || this.getActiveDevicePreset().defaultLowFx;
   }
 
   private applyPerfBudget(): void {
     const low = this.isLowFxActive();
+    const preset = this.getActiveDevicePreset();
     if (this.settings.perfMode === 'high') {
       this.particles.setBudget(160, 340);
     } else if (low) {
-      this.particles.setBudget(72, 150);
+      this.particles.setBudget(Math.min(72, preset.snowBudget), Math.min(150, preset.sparkBudget));
     } else {
-      this.particles.setBudget(130, 260);
+      this.particles.setBudget(preset.snowBudget, preset.sparkBudget);
     }
   }
 
@@ -1729,6 +1797,9 @@ class SixSevenApp {
 
     this.drawer.querySelectorAll<HTMLButtonElement>('[data-framing]').forEach((b) => {
       b.classList.toggle('active', b.dataset.framing === this.settings.framingMode);
+    });
+    this.drawer.querySelectorAll<HTMLButtonElement>('[data-device]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.device === this.settings.deviceProfile);
     });
     this.drawer.querySelectorAll<HTMLButtonElement>('[data-perf]').forEach((b) => {
       b.classList.toggle('active', b.dataset.perf === this.settings.perfMode);
@@ -1805,8 +1876,9 @@ class SixSevenApp {
   }
 
   private handleResize(): void {
-    // 策略分离：实录视频/导出优先高画质（最高 2x）；实时摄像头优先保 30+ FPS（自动上限 1.15 / 降级 1.0）
+    // 策略分离：实录视频/导出优先高画质（最高 2x）；实时摄像头按设备档位分流（桌面 1.5x / 手机 1.0x）
     const isQualityMode = this.mode === 'video' || this.exportingVideo;
+    const preset = this.getActiveDevicePreset();
     const maxDpr = isQualityMode
       ? 2
       : this.settings.perfMode === 'eco'
@@ -1815,7 +1887,7 @@ class SixSevenApp {
           ? 2
           : this.autoLowFx
             ? 1.0
-            : 1.15;
+            : preset.maxDpr;
     const dpr = Math.min(maxDpr, window.devicePixelRatio || 1);
     const w = window.innerWidth;
     const h = window.innerHeight;
@@ -1893,13 +1965,25 @@ class SixSevenApp {
 
     if (this.mode === 'camera' || this.mode === 'video') {
       const priority = this.mode === 'video' || this.exportingVideo ? 'quality' : 'fps';
+      const preset = this.getActiveDevicePreset();
       frame = this.vision.detect(this.video, nowMs, {
         maxPeople: this.settings.maxPeople,
         mirror: this.settings.mirror,
         mappingMode: this.settings.mappingMode,
         yearIsLeft,
         framingMode: this.settings.framingMode,
-        minDetectIntervalMs: priority === 'quality' ? 16 : lowFx ? 46 : 30,
+        minDetectIntervalMs:
+          priority === 'quality'
+            ? 16
+            : preset.profile === 'mobile'
+              ? preset.minDetectIntervalMs
+              : lowFx
+                ? 28
+                : preset.minDetectIntervalMs,
+        inferMaxDim: priority === 'quality' ? undefined : preset.inferMaxDim,
+        enableOnnx: priority === 'quality' ? true : preset.enableOnnx,
+        onnxIntervalMs: priority === 'quality' ? 45 : preset.onnxIntervalMs,
+        enableRoiRescue: priority === 'quality' ? true : preset.enableRoiRescue,
         priority,
       });
     } else if (this.mode === 'demo') {
@@ -2054,8 +2138,13 @@ class SixSevenApp {
     this.dbgLastStatus = '';
     this.dbgLastFraming = '';
     this.dbgPrevAnchors.clear();
+    this.dbgPrevDeltas.clear();
+    this.dbgHandLifetimes.clear();
+    this.dbgGhostBurstCount = 0;
     this.dbgLowSpeedJitterSum = 0;
     this.dbgLowSpeedJitterCount = 0;
+    this.dbgHighSpeedJitterSum = 0;
+    this.dbgHighSpeedJitterCount = 0;
   }
 
   private recordDebugFrame(frame: TrackingFrame): void {
@@ -2075,23 +2164,44 @@ class SixSevenApp {
     this.dbgLastStatus = frame.status;
     this.dbgLastFraming = frame.framing ?? '';
 
-    // 统计低速帧（speedNorm < 0.45）相邻帧锚点抖动均值
+    // 统计低速微颤均值、高速二阶折返抖动均值与短命幽灵闪现次数（<=2 帧即消失）
     const seenIdsNow = new Set<string>();
     for (const h of frame.hands) {
       seenIdsNow.add(h.id);
+      this.dbgHandLifetimes.set(h.id, (this.dbgHandLifetimes.get(h.id) ?? 0) + 1);
       const prevPt = this.dbgPrevAnchors.get(h.id);
       const spd = Math.hypot(h.vx ?? 0, h.vy);
-      if (prevPt && spd < 0.45 && Number.isFinite(h.anchor.x) && Number.isFinite(h.anchor.y)) {
-        const d = Math.hypot(h.anchor.x - prevPt.x, h.anchor.y - prevPt.y);
-        if (d < 0.15) {
+      if (prevPt && Number.isFinite(h.anchor.x) && Number.isFinite(h.anchor.y)) {
+        const dx = h.anchor.x - prevPt.x;
+        const dy = h.anchor.y - prevPt.y;
+        const d = Math.hypot(dx, dy);
+        if (spd < 0.45 && d < 0.15) {
           this.dbgLowSpeedJitterSum += d;
           this.dbgLowSpeedJitterCount += 1;
         }
+        const prevDelta = this.dbgPrevDeltas.get(h.id);
+        if (spd >= 0.75 && prevDelta && d < 0.2) {
+          const reversalY = prevDelta.dy * dy < 0;
+          const jerking = Math.abs(dy - prevDelta.dy);
+          if (reversalY || jerking > 0.025) {
+            this.dbgHighSpeedJitterSum += jerking;
+            this.dbgHighSpeedJitterCount += 1;
+          }
+        }
+        this.dbgPrevDeltas.set(h.id, { dx, dy });
       }
       this.dbgPrevAnchors.set(h.id, { x: h.anchor.x, y: h.anchor.y });
     }
-    for (const k of this.dbgPrevAnchors.keys()) {
-      if (!seenIdsNow.has(k)) this.dbgPrevAnchors.delete(k);
+    for (const k of [...this.dbgPrevAnchors.keys()]) {
+      if (!seenIdsNow.has(k)) {
+        const life = this.dbgHandLifetimes.get(k) ?? 0;
+        if (life > 0 && life <= 2) {
+          this.dbgGhostBurstCount += 1;
+        }
+        this.dbgPrevAnchors.delete(k);
+        this.dbgPrevDeltas.delete(k);
+        this.dbgHandLifetimes.delete(k);
+      }
     }
 
     if (pCount <= 1) {
@@ -2146,6 +2256,8 @@ class SixSevenApp {
     const diag = this.vision.getDiagnostics();
     return {
       mode: this.mode,
+      deviceProfile: resolveDeviceProfile(this.settings.deviceProfile, this.detectedDevice),
+      mirror: this.settings.mirror,
       maxPeopleSetting: this.settings.maxPeople,
       frames: this.dbgFrames,
       framesWithHands: this.dbgFramesWithHands,
@@ -2157,15 +2269,24 @@ class SixSevenApp {
       crossPersonOrderViolations: this.dbgCrossPersonOrderViolations,
       sameLabelPerPersonViolations: this.dbgSameLabelPerPersonViolations,
       idChurnCount: this.dbgIdChurnCount,
+      ghostBurstCount: this.dbgGhostBurstCount,
       roiRescueHits: diag.roiRescueHits,
       posePalmHits: diag.posePalmHits,
       onnxHandHits: diag.onnxHandHits,
+      faceRejectedCount: diag.faceRejectedCount,
+      skinRejectedCount: diag.skinRejectedCount,
+      clutterRejectedCount: diag.clutterRejectedCount,
+      faceCalibrated: diag.faceCalibrated,
       onnxReady: diag.onnxReady,
       onnxProvider: diag.onnxProvider,
       onnxAvgInferMs: diag.onnxAvgInferMs,
       lowSpeedJitterMilli:
         this.dbgLowSpeedJitterCount > 0
           ? Number(((this.dbgLowSpeedJitterSum / this.dbgLowSpeedJitterCount) * 1000).toFixed(2))
+          : 0,
+      highSpeedJitterMilli:
+        this.dbgHighSpeedJitterCount > 0
+          ? Number(((this.dbgHighSpeedJitterSum / this.dbgHighSpeedJitterCount) * 1000).toFixed(2))
           : 0,
       lastSingleHandIds: this.dbgLastSingleHandIds,
       avgFps: Number(this.smoothRenderFps.toFixed(1)),

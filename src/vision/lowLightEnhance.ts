@@ -20,31 +20,18 @@ const gammaLutCache = new Map<number, Uint8Array>();
 let sharpenScratch: Uint8ClampedArray | null = null;
 
 /**
- * 默认常开的暗光抗模糊预处理参数曲线（双通道防过曝）：
- * - 全图 CSS 滤镜：仅 avgLuma < 128 才温和提亮，正常光照直接 'none'（不洗白人脸/上衣、省 GPU）
- * - ROI 局部画布：始终启用非线性暗部 Gamma 提亮与轻量锐化（拉暗部不爆高光）
- * - 仅作用于喂给 AI 模型的离屏画布，不改变用户看到的原画
+ * 预处理参数：
+ * - 已按需求彻底关闭全图、ONNX 与 ROI 的暗部提亮与 Gamma 曲线（不再放大暗部噪点与塑料袋反光）
+ * - 仅在 ROI 局部裁切保留不改变亮度的轻度 4-邻域边缘锐化
  */
-export function computeLowLightProfile(avgLuma: number): LowLightProfile {
-  const safeLuma = Number.isFinite(avgLuma) ? avgLuma : 128;
-  const fullDarkness = Math.max(0, Math.min(1, (128 - safeLuma) / 88));
-  const brightness = 1.03 + fullDarkness * 0.45;
-  const contrast = 1.03 + fullDarkness * 0.17;
-  const saturate = 1.02 + fullDarkness * 0.06;
-
-  const roiDarkness = Math.max(0, Math.min(1, (165 - safeLuma) / 115));
-  const gamma = 0.88 - roiDarkness * 0.24;
-  const sharpen = 0.22 + roiDarkness * 0.26;
+export function computeLowLightProfile(_avgLuma: number): LowLightProfile {
   return {
-    brightness,
-    contrast,
-    saturate,
-    gamma,
-    sharpen,
-    cssFilter:
-      fullDarkness <= 0.01
-        ? 'none'
-        : `brightness(${brightness.toFixed(2)}) contrast(${contrast.toFixed(2)}) saturate(${saturate.toFixed(2)})`,
+    brightness: 1,
+    contrast: 1,
+    saturate: 1,
+    gamma: 1,
+    sharpen: 0.24,
+    cssFilter: 'none',
   };
 }
 
@@ -64,29 +51,18 @@ export function buildGammaLut(gamma: number): Uint8Array {
 }
 
 /**
- * 面向 ROI 小画布（如 192×192）的原地 Gamma 提亮 + 轻量 4-邻域锐化：
- * 显著强化暗光与运动模糊手掌的轮廓边缘，单帧耗时 < 0.6ms。
+ * 面向 ROI 小画布（如 192×192）的原地轻量 4-邻域边缘锐化：
+ * 零暗部提亮、零 Gamma 曲线，保持整体平均亮度不变，仅强化模糊手掌轮廓边缘。
  */
-export function applyLowLightSharpenRGBA(
+export function applyRoiEdgeSharpenRGBA(
   data: Uint8ClampedArray,
   width: number,
   height: number,
-  lut: Uint8Array,
-  sharpenAmount: number,
+  sharpenAmount = 0.24,
 ): void {
   const len = width * height * 4;
-  if (data.length < len || width < 3 || height < 3) return;
+  if (data.length < len || width < 3 || height < 3 || sharpenAmount <= 0.05) return;
 
-  // 1) 非线性暗部提亮（原地查表）
-  for (let i = 0; i < len; i += 4) {
-    data[i] = lut[data[i]];
-    data[i + 1] = lut[data[i + 1]];
-    data[i + 2] = lut[data[i + 2]];
-  }
-
-  if (sharpenAmount <= 0.05) return;
-
-  // 2) 轻量 4-邻域锐化（复用静态缓冲避免覆盖相邻像素与高频 GC）
   if (!sharpenScratch || sharpenScratch.length < len) {
     sharpenScratch = new Uint8ClampedArray(len);
   }
@@ -109,6 +85,19 @@ export function applyLowLightSharpenRGBA(
       }
     }
   }
+}
+
+/**
+ * 兼容导出：已关闭非线性暗部提亮，仅保留 ROI 轻量 4-邻域边缘锐化。
+ */
+export function applyLowLightSharpenRGBA(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  _lut: Uint8Array,
+  sharpenAmount: number,
+): void {
+  applyRoiEdgeSharpenRGBA(data, width, height, sharpenAmount);
 }
 
 /**

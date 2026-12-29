@@ -151,7 +151,7 @@ export function applyLowSpeedDeadzone(
 ): Point2D {
   if (!Number.isFinite(prev.x) || !Number.isFinite(prev.y)) return next;
   if (!Number.isFinite(next.x) || !Number.isFinite(next.y)) return prev;
-  if (speedNorm >= 0.75) return next;
+  if (speedNorm >= 0.48) return next;
   const d = pointDist(prev, next);
   if (d >= deadzoneRadius + softBand) return next;
   let gain = 0.08;
@@ -166,9 +166,99 @@ export function applyLowSpeedDeadzone(
   };
 }
 
+export interface FaceExclusionBox {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  kind?: 'face' | 'head' | 'pose';
+}
+
+export interface HandLandmarkPcaMetrics {
+  sigma1: number;
+  sigma2: number;
+  elongation: number;
+  validBoneTopology: boolean;
+}
+
 /**
- * 几何拒识门控（全向手版）：支持手心、手背、手侧边/刀手与半握拳，
- * 仅剔除过小噪点、过大伪影或完全退化的 1D 直线伪影。
+ * 计算 21 点手掌关键点的 2D 主成分分析（PCA）标准差与指骨拓扑校验：
+ * - 用闭合公式直接求 2x2 协方差矩阵特征值 λ1 >= λ2 >= 0（零矩阵库依赖）
+ * - 校验 4 条手指骨链长度比例：剔除炸裂假骨架与坍缩在塑料袋/脸颊上的 1D 点团
+ */
+export function computeHandLandmarkPcaMetrics(landmarks: Point2D[]): HandLandmarkPcaMetrics {
+  const n = landmarks.length;
+  if (n < 18) {
+    return { sigma1: 0, sigma2: 0, elongation: Infinity, validBoneTopology: false };
+  }
+
+  let mx = 0;
+  let my = 0;
+  for (let i = 0; i < n; i++) {
+    mx += landmarks[i].x;
+    my += landmarks[i].y;
+  }
+  mx /= n;
+  my /= n;
+
+  let cxx = 0;
+  let cxy = 0;
+  let cyy = 0;
+  for (let i = 0; i < n; i++) {
+    const dx = landmarks[i].x - mx;
+    const dy = landmarks[i].y - my;
+    cxx += dx * dx;
+    cxy += dx * dy;
+    cyy += dy * dy;
+  }
+  cxx /= n;
+  cxy /= n;
+  cyy /= n;
+
+  const trace = cxx + cyy;
+  const disc = Math.sqrt(Math.max(0, (cxx - cyy) * (cxx - cyy) + 4 * cxy * cxy));
+  const lambda1 = Math.max(0, 0.5 * (trace + disc));
+  const lambda2 = Math.max(0, 0.5 * (trace - disc));
+  const sigma1 = Math.sqrt(lambda1);
+  const sigma2 = Math.sqrt(lambda2);
+  const elongation = sigma2 > 1e-6 ? sigma1 / sigma2 : Infinity;
+
+  const palmLen = Math.max(1e-4, pointDist(landmarks[0], landmarks[9]));
+  const chains: number[][] = [
+    [5, 6, 7, 8],
+    [9, 10, 11, 12],
+    [13, 14, 15, 16],
+    [17, 18, 19, 20],
+  ];
+  let validChains = 0;
+  let brokenBone = false;
+  for (let c = 0; c < chains.length; c++) {
+    const ch = chains[c];
+    if (ch[ch.length - 1] >= n) continue;
+    let totalLen = 0;
+    for (let j = 0; j < ch.length - 1; j++) {
+      const seg = pointDist(landmarks[ch[j]], landmarks[ch[j + 1]]);
+      if (seg > palmLen * 1.95) {
+        brokenBone = true;
+        break;
+      }
+      totalLen += seg;
+    }
+    if (brokenBone) break;
+    if (totalLen >= palmLen * 0.52) validChains += 1;
+  }
+
+  return {
+    sigma1,
+    sigma2,
+    elongation,
+    validBoneTopology: !brokenBone && validChains >= 2,
+  };
+}
+
+/**
+ * 几何拒识门控（全向手 + 2D PCA + 指骨拓扑版）：支持手心、手背、手侧边/刀手与半握拳，
+ * 剔除过小噪点、过大伪影、炸裂假骨架或坍缩成 1D 的塑料袋/脸颊误检点团。
  */
 export function isValidHandGeometry(landmarks: Point2D[]): boolean {
   if (landmarks.length < 18) return false;
@@ -218,9 +308,304 @@ export function isValidHandGeometry(landmarks: Point2D[]): boolean {
     if (maxFingerDist < palmLen * 1.08) return false;
   }
 
+  // 2D PCA 主成分形状与指骨拓扑校验（elongation 放宽至 18，避免误杀极端竖向侧手/刀手；1D 直线由 sigma2 >= 0.0022 拦截）
+  const pca = computeHandLandmarkPcaMetrics(landmarks);
+  if (!pca.validBoneTopology) return false;
+  if (pca.sigma1 < 0.011 || pca.sigma1 > 0.24) return false;
+  if (pca.sigma2 < 0.0022 || pca.elongation > 18.0) return false;
+
   // 放宽边缘容忍：手甩到画面外半只（-0.14..1.14）仍视为有效手，交由渲染层边缘吸附保持 6/7 跟随
   if (wrist.x < -0.14 || wrist.x > 1.14 || wrist.y < -0.14 || wrist.y > 1.14) return false;
   return true;
+}
+
+/**
+ * 利用 Pose 11 个面部关键点（0..10）计算头脸排除框：
+ * - 水平各扩 0.26 * w，向上扩 0.80 * h 盖住额头头发，向下扩 0.45 * h 盖住下巴；
+ * - 仅见鼻尖时按肩宽回退估算椭圆包围盒。
+ */
+export function computePoseFaceBox(
+  faceLandmarks: Point2D[],
+  shoulderWidth: number,
+  nose?: Point2D,
+): FaceExclusionBox | undefined {
+  const valid = faceLandmarks.filter(
+    (pt) => pt && Number.isFinite(pt.x) && Number.isFinite(pt.y),
+  );
+  if (valid.length >= 3) {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < valid.length; i++) {
+      const p = valid[i];
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    const w = Math.max(0.03, maxX - minX);
+    const h = Math.max(0.035, maxY - minY);
+    return {
+      x1: Math.max(0, minX - w * 0.26),
+      x2: Math.min(1, maxX + w * 0.26),
+      y1: Math.max(0, minY - h * 0.8),
+      y2: Math.min(1, maxY + h * 0.45),
+      kind: 'pose',
+    };
+  }
+  if (nose) {
+    const rx = Math.max(0.045, shoulderWidth * 0.34);
+    const ry = Math.max(0.06, shoulderWidth * 0.42);
+    return {
+      x1: Math.max(0, nose.x - rx),
+      x2: Math.min(1, nose.x + rx),
+      y1: Math.max(0, nose.y - ry),
+      y2: Math.min(1, nose.y + ry),
+      kind: 'pose',
+    };
+  }
+  return undefined;
+}
+
+/** 计算候选框与脸部排除框的交集占候选框自身面积的比例 */
+export function computeBoxOverlapRatio(
+  candBox: { x1: number; y1: number; x2: number; y2: number },
+  faceBox: { x1: number; y1: number; x2: number; y2: number },
+): number {
+  const ix1 = Math.max(candBox.x1, faceBox.x1);
+  const iy1 = Math.max(candBox.y1, faceBox.y1);
+  const ix2 = Math.min(candBox.x2, faceBox.x2);
+  const iy2 = Math.min(candBox.y2, faceBox.y2);
+  const iw = Math.max(0, ix2 - ix1);
+  const ih = Math.max(0, iy2 - iy1);
+  const inter = iw * ih;
+  if (inter <= 0) return 0;
+  const candArea = Math.max(1e-6, (candBox.x2 - candBox.x1) * (candBox.y2 - candBox.y1));
+  return inter / candArea;
+}
+
+function adjustFaceBox(box: FaceExclusionBox): { x1: number; y1: number; x2: number; y2: number } {
+  const bw = Math.max(0.02, box.x2 - box.x1);
+  const bh = Math.max(0.02, box.y2 - box.y1);
+  if (box.kind === 'face') {
+    return {
+      x1: Math.max(0, box.x1 - bw * 0.12),
+      x2: Math.min(1, box.x2 + bw * 0.12),
+      y1: Math.max(0, box.y1 - bh * 0.18),
+      y2: Math.min(1, box.y2 + bh * 0.18),
+    };
+  }
+  if (box.kind === 'head') {
+    // Head 框略宽，水平收窄 4% 避免误伤贴近耳侧的正常举手
+    return {
+      x1: box.x1 + bw * 0.04,
+      x2: box.x2 - bw * 0.04,
+      y1: box.y1,
+      y2: box.y2,
+    };
+  }
+  return box;
+}
+
+/**
+ * 人脸排除区判定（兼容旧 2 参数椭圆调用 + 扩展支持 Pose faceBox、YOLOX head/face 框与候选框重叠率）。
+ */
+export function isPointInFaceExclusionZone(
+  pt: Point2D,
+  person: PersonPose | undefined,
+  extraFaceBoxes?: FaceExclusionBox[],
+  candBox?: { x1: number; y1: number; x2: number; y2: number },
+): boolean {
+  if (person?.nose) {
+    const rx = Math.max(0.045, person.shoulderWidth * 0.34);
+    const ry = Math.max(0.06, person.shoulderWidth * 0.42);
+    const nx = (pt.x - person.nose.x) / rx;
+    const ny = (pt.y - person.nose.y) / ry;
+    if (nx * nx + ny * ny <= 1.0) return true;
+  }
+
+  const boxes: FaceExclusionBox[] = [];
+  if (person?.faceBox) {
+    boxes.push({ ...person.faceBox, kind: 'pose' });
+  }
+  if (extraFaceBoxes && extraFaceBoxes.length > 0) {
+    for (let i = 0; i < extraFaceBoxes.length; i++) {
+      boxes.push(extraFaceBoxes[i]);
+    }
+  }
+
+  for (let i = 0; i < boxes.length; i++) {
+    const adj = adjustFaceBox(boxes[i]);
+    if (pt.x >= adj.x1 && pt.x <= adj.x2 && pt.y >= adj.y1 && pt.y <= adj.y2) {
+      return true;
+    }
+    if (candBox && computeBoxOverlapRatio(candBox, adj) >= 0.3) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 分态脸区门控：
+ * - 不在脸区：直接放行
+ * - 在脸区且从未在脸外锁定：一律拦截（彻底取消高分绕过！）
+ * - 已在脸外锁定且正在挥动或有手臂连通：允许在 450ms 内平滑穿过脸前
+ */
+export function canPassFaceGate(params: {
+  inFace: boolean;
+  everLockedOutsideFace: boolean;
+  handSpeed: number;
+  hasArmLink: boolean;
+  dwellInFaceMs?: number;
+}): boolean {
+  if (!params.inFace) return true;
+  if (!params.everLockedOutsideFace) return false;
+  if ((params.dwellInFaceMs ?? 0) > 450) return false;
+  return params.handSpeed >= 0.32 || params.hasArmLink;
+}
+
+interface ClutterCell {
+  x: number;
+  y: number;
+  staticMs: number;
+  lastSeenMs: number;
+  suppressed: boolean;
+}
+
+/**
+ * 静态背景杂物驻留抑制器（专治挂壁塑料袋、椅背、挂件被重复误检）：
+ * - 无手臂连通且无运动超过 260ms 即标记为抑制区；
+ * - 命中已抑制区且运动能量仍 < 0.14 时持续拒识；
+ * - 真手（有手臂连通或已确认肤色真手）或出现明显运动（>= 0.14）立即解除抑制。
+ */
+export class StaticClutterSuppressor {
+  private cells: ClutterCell[] = [];
+  private readonly maxCells = 12;
+  private readonly matchRadius = 0.055;
+  private readonly ttlMs = 6500;
+
+  observeAndCheck(
+    pt: Point2D,
+    dtMs: number,
+    nowMs: number,
+    motionEnergy: number,
+    hasArmLink: boolean,
+    isConfirmedSkinHand = false,
+  ): boolean {
+    // 清理过期记录
+    for (let i = this.cells.length - 1; i >= 0; i--) {
+      if (nowMs - this.cells[i].lastSeenMs > this.ttlMs) {
+        this.cells.splice(i, 1);
+      }
+    }
+
+    let idx = -1;
+    let bestDist = this.matchRadius;
+    for (let i = 0; i < this.cells.length; i++) {
+      const d = pointDist(pt, this.cells[i]);
+      if (d <= bestDist) {
+        bestDist = d;
+        idx = i;
+      }
+    }
+
+    if (hasArmLink || isConfirmedSkinHand) {
+      if (idx >= 0) this.cells.splice(idx, 1);
+      return false;
+    }
+
+    const safeDt = Math.max(0, Math.min(180, Number.isFinite(dtMs) ? dtMs : 33));
+    if (idx < 0) {
+      if (this.cells.length >= this.maxCells) {
+        let oldestIdx = 0;
+        for (let i = 1; i < this.cells.length; i++) {
+          if (this.cells[i].lastSeenMs < this.cells[oldestIdx].lastSeenMs) oldestIdx = i;
+        }
+        this.cells.splice(oldestIdx, 1);
+      }
+      const cell: ClutterCell = {
+        x: pt.x,
+        y: pt.y,
+        staticMs: motionEnergy < 0.06 ? safeDt : 0,
+        lastSeenMs: nowMs,
+        suppressed: false,
+      };
+      if (cell.staticMs >= 260) cell.suppressed = true;
+      this.cells.push(cell);
+      return cell.suppressed;
+    }
+
+    const cell = this.cells[idx];
+    cell.lastSeenMs = nowMs;
+    cell.x = cell.x * 0.7 + pt.x * 0.3;
+    cell.y = cell.y * 0.7 + pt.y * 0.3;
+
+    if (motionEnergy >= 0.14) {
+      cell.staticMs = 0;
+      cell.suppressed = false;
+      return false;
+    }
+
+    if (motionEnergy < 0.06) {
+      cell.staticMs += safeDt;
+      if (cell.staticMs >= 260) {
+        cell.suppressed = true;
+      }
+    }
+    return cell.suppressed;
+  }
+
+  reset(): void {
+    this.cells = [];
+  }
+}
+
+/**
+ * ONNX 手部候选框几何合理性过滤：剔除极小噪点、占满半屏的误检以及极端长条畸形框。
+ */
+export function isValidOnnxHandBox(box: {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  cx: number;
+  cy: number;
+}): boolean {
+  const bw = box.x2 - box.x1;
+  const bh = box.y2 - box.y1;
+  if (!Number.isFinite(bw) || !Number.isFinite(bh)) return false;
+  if (bw < 0.032 || bh < 0.032) return false;
+  if (bw > 0.52 || bh > 0.52) return false;
+  const aspect = bw / Math.max(1e-4, bh);
+  if (aspect < 0.32 || aspect > 3.1) return false;
+  return true;
+}
+
+/**
+ * 无人背景护栏（专治空房间静止塑料袋/椅背/挂件被 ONNX 误判为手）：
+ * 当 MediaPipe 未检测到任何人体时：
+ * - 已锁定轨迹继续延续（防闪烁）
+ * - MediaPipe 和 ONNX 都没看到人体/头/脸时，仅放行「已有另一只 MediaPipe 真手支撑的近景手」或「明显运动中的手」
+ * - ONNX 看到了人体但 Pose 暂漏检时，放宽至轻微运动或高置信框
+ */
+export function shouldAllowOnnxBoxWithoutPerson(params: {
+  isLockedTrack: boolean;
+  hasActiveMediaPipeHand: boolean;
+  boxScore: number;
+  motionEnergy: number;
+  boxCy: number;
+  hasOnnxPerson: boolean;
+}): boolean {
+  if (params.isLockedTrack) return true;
+  if (!params.hasOnnxPerson) {
+    if (params.hasActiveMediaPipeHand && params.boxScore >= 0.38) {
+      return true;
+    }
+    return params.motionEnergy >= 0.09 && params.boxScore >= 0.48 && params.boxCy >= 0.14;
+  }
+  return params.motionEnergy >= 0.07 || params.boxScore >= 0.52;
 }
 
 export interface PosePalmResult {
@@ -422,11 +807,11 @@ export class HandKalman2D {
     this.px01 = (1 - kx0) * oldPx01;
     this.px11 = Math.max(1e-5, this.px11 - kx1 * oldPx01);
 
-    // Y 轴标量卡尔曼更新（带拐点新息自适应：大幅反向甩手时瞬间抬升速度协方差，消除反转滞后）
+    // Y 轴标量卡尔曼更新（带拐点新息自适应：收敛触发阈值与增益上限，压低单帧毛刺冲击）
     const innovY = measY - this.y;
     const absInnovY = Math.abs(innovY);
-    if (absInnovY > 0.045) {
-      const boost = Math.min(8.0, (absInnovY - 0.045) / 0.03 + 1.0);
+    if (absInnovY > 0.055) {
+      const boost = Math.min(4.5, (absInnovY - 0.055) / 0.035 + 1.0);
       this.py00 += 0.002 * boost;
       this.py11 += 1.2 * boost;
     }
@@ -1196,13 +1581,11 @@ export function isWristRaisedNormalized(
   const sw = Math.max(0.08, shoulderWidth);
 
   if (framing === 'seated') {
-    // 坐姿近景：肩部常在 y = 0.52–0.68，双手常在胸前/镜头下半部挥动
-    if (wasRaised) {
-      if (shoulder && wrist.y < shoulder.y + sw * 0.72) return true;
-      return wrist.y < 0.92;
+    // 坐姿近景：优先严格按肩线比例判定，杜绝桌面/下垂手误触 6/7
+    if (shoulder) {
+      return wrist.y < shoulder.y + sw * (wasRaised ? 0.68 : 0.48);
     }
-    if (shoulder && wrist.y < shoulder.y + sw * 0.52) return true;
-    return wrist.y < 0.86;
+    return wrist.y < (wasRaised ? 0.9 : 0.82);
   }
 
   // 站姿（兼顾原有远景防误触逻辑）

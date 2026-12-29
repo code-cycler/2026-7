@@ -40,6 +40,11 @@ export interface Translations {
   perfAuto: string;
   perfHigh: string;
   perfEco: string;
+  deviceProfileLabel: string;
+  deviceAuto: string;
+  deviceDesktop: string;
+  deviceMobile: string;
+  toastSwitchDevice: (profile: 'auto' | 'desktop' | 'mobile') => string;
   btnImportVideo: string;
   btnImportShort: string;
   videoModeStatus: string;
@@ -188,6 +193,16 @@ const ZH: Translations = {
   perfAuto: '自动',
   perfHigh: '画质',
   perfEco: '流畅',
+  deviceProfileLabel: '设备场景',
+  deviceAuto: '自动',
+  deviceDesktop: '电脑',
+  deviceMobile: '手机省电',
+  toastSwitchDevice: (profile) =>
+    profile === 'desktop'
+      ? '已切换为电脑高帧模式（重开摄像头生效）'
+      : profile === 'mobile'
+        ? '已切换为手机省电降画质模式（重开摄像头生效）'
+        : '已切换为自动识别设备场景',
   btnImportVideo: '导入视频识别',
   btnImportShort: '导入视频',
   videoModeStatus: '视频模式 · 本地识别中',
@@ -355,6 +370,16 @@ const EN: Translations = {
   perfAuto: 'Auto',
   perfHigh: 'Quality',
   perfEco: 'Smooth',
+  deviceProfileLabel: 'Device Profile',
+  deviceAuto: 'Auto',
+  deviceDesktop: 'Desktop',
+  deviceMobile: 'Mobile Lite',
+  toastSwitchDevice: (profile) =>
+    profile === 'desktop'
+      ? 'Switched to Desktop 60fps mode (restart camera to apply)'
+      : profile === 'mobile'
+        ? 'Switched to Mobile Lite mode (restart camera to apply)'
+        : 'Switched to Auto device detection',
   btnImportVideo: 'Import Video',
   btnImportShort: 'Video',
   videoModeStatus: 'Video Mode · Local Tracking',

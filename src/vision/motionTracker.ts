@@ -113,6 +113,7 @@ export class MotionTracker {
   private useBufA = true;
   private hasPrev = false;
   private diffMap: Uint8Array = new Uint8Array(TOTAL_PIXELS);
+  private lastRgba: Uint8ClampedArray | null = null;
   private lastVideoTime = -1;
   private ready = false;
   private avgLuma = 128;
@@ -128,9 +129,18 @@ export class MotionTracker {
     return Boolean(this.ctx);
   }
 
-  /** 当前画面平均亮度（0..255），供低光照自动增强使用 */
+  /** 当前画面平均亮度（0..255） */
   getAverageLuma(): number {
     return this.avgLuma;
+  }
+
+  /**
+   * 复用帧差采样出的低分辨率 RGBA 缓冲（已按 mirror 翻转，坐标与归一化屏幕坐标完全一致）。
+   * 零额外 GPU getImageData 开销。
+   */
+  getColorGrid(): { width: number; height: number; rgba: Uint8ClampedArray } | null {
+    if (!this.lastRgba) return null;
+    return { width: GRID_W, height: GRID_H, rgba: this.lastRgba };
   }
 
   /** 更新当前视频帧的灰度差分图与平均亮度 */
@@ -161,6 +171,11 @@ export class MotionTracker {
       return;
     }
 
+    if (!this.lastRgba || this.lastRgba.length !== TOTAL_PIXELS * 4) {
+      this.lastRgba = new Uint8ClampedArray(TOTAL_PIXELS * 4);
+    }
+    this.lastRgba.set(pixels.subarray(0, TOTAL_PIXELS * 4));
+
     const curr = this.useBufA ? this.bufA : this.bufB;
     const prev = this.useBufA ? this.bufB : this.bufA;
     let lumaSum = 0;
@@ -177,8 +192,8 @@ export class MotionTracker {
     if (this.hasPrev) {
       const diff = this.diffMap;
       let activeCount = 0;
-  // 暗光低快门下进一步放宽差分阈值，保留弱对比暗部模糊运动信号
-  const diffThresh = this.avgLuma < 72 ? 6 : this.avgLuma < 115 ? 9 : 13;
+      // 固定稳健差分阈值：保留低帧率低快门运动模糊响应，不再在暗部放宽阈值放大传感噪点
+      const diffThresh = 10;
       for (let i = 0; i < TOTAL_PIXELS; i++) {
         const d = Math.abs(curr[i] - prev[i]);
         if (d > diffThresh) {
@@ -241,5 +256,6 @@ export class MotionTracker {
     this.ready = false;
     this.avgLuma = 128;
     this.diffMap.fill(0);
+    this.lastRgba = null;
   }
 }

@@ -682,36 +682,39 @@ export class SceneRenderer {
         ? Math.max(0.82, Math.min(1.16, 0.78 + person.shoulderWidth * 0.52))
         : 1.0;
 
-      // 速度自适应跟手系数：低速稳如磐石锁死微颤，中高速挥舞瞬间拉满跟手响应
+      // 速度自适应跟手系数：低速稳住微颤，中高速大幅提速（消除贴纸偏内侧 12% 拖尾，同时避免 1 帧硬切）
       const handSpeed = Math.hypot(h.vx ?? 0, h.vy);
-      const speedT = Math.max(0, Math.min(1, (handSpeed - 0.25) / 1.1));
-      const xRate = 8.5 + speedT * 14;
+      const speedT = Math.max(0, Math.min(1, (handSpeed - 0.2) / 0.9));
+      const xRate = 18 + speedT * 26;
       const yRate =
-        (peopleCount === 1 ? 10.5 : 9.5) +
-        speedT * (peopleCount === 1 ? 58 : 44) +
-        Math.min(28, intensity * 28);
+        (peopleCount === 1 ? 20.0 : 18.0) +
+        speedT * (peopleCount === 1 ? 30 : 25) +
+        Math.min(10, intensity * 10);
       let xSmoothRate = 1 - Math.exp(-xRate * dt);
       let ySmoothRate = 1 - Math.exp(-yRate * dt);
-      const angleSmoothRate = 1 - Math.exp(-(10 + speedT * 18) * dt);
+      const angleSmoothRate = 1 - Math.exp(-(12 + speedT * 16) * dt);
 
-      // 弹性缩放与动态速度倾角仅在中高速挥舞时起效，低速静止不随速度噪声晃动
+      // 弹性缩放与连续动态倾角（使用 tanh 消除换向过零时的左右甩抽）
       const absVy = Math.abs(h.vy);
       const moveFactor = Math.max(0, absVy - 0.45);
       const speedBoost = Math.min(0.18, moveFactor * 0.05);
       const targetScale = h.raised ? (1 + intensity * 0.14 + speedBoost) * shoulderFactor : 0;
-      const dynamicTilt = Math.max(
-        -0.26,
-        Math.min(0.26, (h.anatomicalSide === 'Left' ? 1 : -1) * Math.sign(h.vy) * moveFactor * 0.068),
-      );
+      const tiltEnvelope = Math.min(1, moveFactor / 0.8);
+      const dynamicTilt =
+        (h.anatomicalSide === 'Left' ? 1 : -1) * Math.tanh(h.vy * 0.65) * tiltEnvelope * 0.22;
       const targetAngle = h.angle + dynamicTilt;
 
       const existing = this.stickers.get(h.id);
       if (existing && Number.isFinite(tx) && Number.isFinite(ty)) {
-        // 像素级微动死区：低速下位移 < 3.5px 时大幅抑制跟随，彻底消除肉眼可见的 1–3px 颤动
-        const pxDist = Math.hypot(tx - existing.x, ty - existing.y);
-        if (handSpeed < 0.35 && pxDist < 3.5) {
-          xSmoothRate *= 0.22;
-          ySmoothRate *= 0.22;
+        // 像素级微动死区（仅在真正静止微颤时生效，起手零发黏）
+        if (handSpeed < 0.25) {
+          const pxDist = Math.hypot(tx - existing.x, ty - existing.y);
+          if (pxDist < 4.5) {
+            const bandT = Math.max(0, Math.min(1, (pxDist - 1.5) / 3.0));
+            const smoothGain = 0.28 + 0.72 * (bandT * bandT * (3 - 2 * bandT));
+            xSmoothRate *= smoothGain;
+            ySmoothRate *= smoothGain;
+          }
         }
         existing.x += (tx - existing.x) * xSmoothRate;
         existing.y += (ty - existing.y) * ySmoothRate;
@@ -737,12 +740,12 @@ export class SceneRenderer {
       }
     }
 
-    // 淡出离开画面或放下的手部贴纸
+    // 淡出离开画面或放下的手部贴纸（干脆收起，不拖长尾）
     for (const [id, st] of this.stickers.entries()) {
       if (!activeIds.has(id)) {
-        st.alpha -= dt * 4.8;
-        st.scale *= Math.pow(0.2, dt);
-        if (st.alpha <= 0.02 || nowMs - st.lastSeenMs > 500) {
+        st.alpha -= dt * 7.5;
+        st.scale *= Math.pow(0.08, dt);
+        if (st.alpha <= 0.02 || nowMs - st.lastSeenMs > 320) {
           this.stickers.delete(id);
           continue;
         }

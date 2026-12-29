@@ -1,5 +1,3 @@
-import { computeLowLightProfile } from './lowLightEnhance.ts';
-
 export const ORT_WASM_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
 export const DEFAULT_ONNX_MODEL_URL = './models/yolox_n_hand_320.onnx';
 export const DEFAULT_ONNX_INPUT_W = 320;
@@ -16,6 +14,17 @@ export interface OnnxHandBox {
   score: number;
   /** -1: 通用 Hand(3)，0: Left-Hand(4)，1: Right-Hand(5) */
   handedness: -1 | 0 | 1;
+}
+
+export interface OnnxRegionBox {
+  cx: number;
+  cy: number;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  score: number;
+  kind: 'head' | 'face';
 }
 
 export interface OnnxDetectorStatus {
@@ -54,7 +63,10 @@ export function rgbaToYoloxBgrFloat32(
   return dst;
 }
 
-function calcIou(a: OnnxHandBox, b: OnnxHandBox): number {
+function calcRectIou(
+  a: { x1: number; y1: number; x2: number; y2: number },
+  b: { x1: number; y1: number; x2: number; y2: number },
+): number {
   const ix1 = Math.max(a.x1, b.x1);
   const iy1 = Math.max(a.y1, b.y1);
   const ix2 = Math.min(a.x2, b.x2);
@@ -66,6 +78,10 @@ function calcIou(a: OnnxHandBox, b: OnnxHandBox): number {
   const areaA = Math.max(0, a.x2 - a.x1) * Math.max(0, a.y2 - a.y1);
   const areaB = Math.max(0, b.x2 - b.x1) * Math.max(0, b.y2 - b.y1);
   return inter / Math.max(1e-6, areaA + areaB - inter);
+}
+
+function calcIou(a: OnnxHandBox, b: OnnxHandBox): number {
+  return calcRectIou(a, b);
 }
 
 /** 标准贪心 IoU 非极大值抑制，按置信度降序保留最高分框 */
@@ -84,6 +100,91 @@ export function nmsHandBoxes(boxes: OnnxHandBox[], iouThresh = 0.45): OnnxHandBo
     if (!suppress) kept.push(box);
   }
   return kept;
+}
+
+/**
+ * 检测 YOLOX 输出中是否存在人体/头/脸（classId 0=Body, 1=Head, 2=Face）。
+ * 用于区分「真人在场 / 纯双手近景」与「空房间静止背景杂物（如塑料袋、椅背）」。
+ */
+export function detectYoloxPersonPresence(
+  raw: Float32Array | number[],
+  scoreThresh = 0.35,
+): boolean {
+  const rowCount = Math.floor(raw.length / 7);
+  for (let i = 0; i < rowCount; i++) {
+    const off = i * 7;
+    const classId = Math.round(raw[off + 1]);
+    if (classId !== 0 && classId !== 1 && classId !== 2) continue;
+    const score = raw[off + 2];
+    if (Number.isFinite(score) && score >= scoreThresh) return true;
+  }
+  return false;
+}
+
+function nmsRegionBoxes(boxes: OnnxRegionBox[], iouThresh = 0.5): OnnxRegionBox[] {
+  if (boxes.length <= 1) return boxes;
+  const sorted = [...boxes].sort((a, b) => b.score - a.score);
+  const kept: OnnxRegionBox[] = [];
+  for (const box of sorted) {
+    let suppress = false;
+    for (const k of kept) {
+      if (k.kind === box.kind && calcRectIou(box, k) > iouThresh) {
+        suppress = true;
+        break;
+      }
+    }
+    if (!suppress) kept.push(box);
+  }
+  return kept;
+}
+
+/**
+ * 解析 PINTO 442 YOLOX 输出中的 Head(1) 与 Face(2) 精确框，按 mirror 翻转 X。
+ */
+export function parseYoloxHeadFaceBoxes(
+  raw: Float32Array | number[],
+  inputW: number,
+  inputH: number,
+  mirror: boolean,
+  scoreThresh = 0.3,
+): OnnxRegionBox[] {
+  const safeW = Math.max(1, inputW);
+  const safeH = Math.max(1, inputH);
+  const rowCount = Math.floor(raw.length / 7);
+  if (rowCount <= 0) return [];
+
+  const regions: OnnxRegionBox[] = [];
+  for (let i = 0; i < rowCount; i++) {
+    const off = i * 7;
+    const classId = Math.round(raw[off + 1]);
+    if (classId !== 1 && classId !== 2) continue;
+
+    const score = raw[off + 2];
+    if (!Number.isFinite(score) || score < scoreThresh) continue;
+
+    const nx1 = clamp01(raw[off + 3] / safeW);
+    const ny1 = clamp01(raw[off + 4] / safeH);
+    const nx2 = clamp01(raw[off + 5] / safeW);
+    const ny2 = clamp01(raw[off + 6] / safeH);
+    const bw = nx2 - nx1;
+    const bh = ny2 - ny1;
+    if (bw < 0.03 || bw > 0.85 || bh < 0.03 || bh > 0.85) continue;
+
+    const sx1 = mirror ? 1 - nx2 : nx1;
+    const sx2 = mirror ? 1 - nx1 : nx2;
+    regions.push({
+      cx: (sx1 + sx2) * 0.5,
+      cy: (ny1 + ny2) * 0.5,
+      x1: sx1,
+      y1: ny1,
+      x2: sx2,
+      y2: ny2,
+      score,
+      kind: classId === 1 ? 'head' : 'face',
+    });
+  }
+
+  return nmsRegionBoxes(regions, 0.5);
 }
 
 /**
@@ -229,7 +330,10 @@ export class OnnxHandDetector {
   private inFlight = false;
   private lastRunStartMs = 0;
   private latestBoxes: OnnxHandBox[] = [];
+  private latestHeadFaceBoxes: OnnxRegionBox[] = [];
+  private latestHasPerson = false;
   private latestTimestampMs = -1;
+  private latestCaptureMs = -1;
   private latestVideoTime = -1;
   private smoothInferMs = 0;
   private disposed = false;
@@ -315,7 +419,7 @@ export class OnnxHandDetector {
     }
   }
 
-  private fillInputBuffer(video: HTMLVideoElement, avgLuma: number): Float32Array | null {
+  private fillInputBuffer(video: HTMLVideoElement, _avgLuma: number): Float32Array | null {
     if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) return null;
     if (!this.canvas) {
       this.canvas = document.createElement('canvas');
@@ -327,10 +431,8 @@ export class OnnxHandDetector {
       this.canvas.height = this.inputH;
     }
 
-    const profile = computeLowLightProfile(avgLuma);
-    this.ctx.filter = profile.cssFilter;
-    this.ctx.drawImage(video, 0, 0, this.inputW, this.inputH);
     this.ctx.filter = 'none';
+    this.ctx.drawImage(video, 0, 0, this.inputW, this.inputH);
 
     let rgba: Uint8ClampedArray;
     try {
@@ -359,6 +461,7 @@ export class OnnxHandDetector {
 
     this.inFlight = true;
     this.lastRunStartMs = nowMs;
+    const captureMs = nowMs;
     const captureVideoTime = video.currentTime;
     const t0 = performance.now();
     const tensor = new this.ort.Tensor('float32', buf.slice(), [1, 3, this.inputH, this.inputW]);
@@ -371,7 +474,16 @@ export class OnnxHandDetector {
         const data = out?.data;
         if (data instanceof Float32Array) {
           this.latestBoxes = parseYoloxPostOutput(data, this.inputW, this.inputH, mirror, 0.24);
+          this.latestHeadFaceBoxes = parseYoloxHeadFaceBoxes(
+            data,
+            this.inputW,
+            this.inputH,
+            mirror,
+            0.3,
+          );
+          this.latestHasPerson = detectYoloxPersonPresence(data, 0.35);
           this.latestTimestampMs = nowMs;
+          this.latestCaptureMs = captureMs;
           this.latestVideoTime = captureVideoTime;
         }
         const cost = performance.now() - t0;
@@ -404,8 +516,17 @@ export class OnnxHandDetector {
         data instanceof Float32Array
           ? parseYoloxPostOutput(data, this.inputW, this.inputH, mirror, 0.24)
           : [];
+      const headFaceBoxes =
+        data instanceof Float32Array
+          ? parseYoloxHeadFaceBoxes(data, this.inputW, this.inputH, mirror, 0.3)
+          : [];
+      const hasPerson =
+        data instanceof Float32Array ? detectYoloxPersonPresence(data, 0.35) : false;
       this.latestBoxes = boxes;
+      this.latestHeadFaceBoxes = headFaceBoxes;
+      this.latestHasPerson = hasPerson;
       this.latestTimestampMs = nowMs;
+      this.latestCaptureMs = nowMs;
       this.latestVideoTime = video.currentTime;
       const cost = performance.now() - t0;
       this.smoothInferMs = this.smoothInferMs > 0 ? this.smoothInferMs * 0.8 + cost * 0.2 : cost;
@@ -415,17 +536,60 @@ export class OnnxHandDetector {
     }
   }
 
-  /** 获取仍新鲜可用的 ONNX 全向手框（超时或视频时间跳变则返回空） */
-  getFreshBoxes(nowMs: number, videoCurrentTime: number, maxAgeMs = 180): OnnxHandBox[] {
+  /** 获取仍新鲜可用的 ONNX 全向手框、精确推理延迟、人体在场标志及头脸框 */
+  getFreshResult(
+    nowMs: number,
+    videoCurrentTime: number,
+    maxAgeMs = 120,
+  ): {
+    boxes: OnnxHandBox[];
+    ageMs: number;
+    hasPerson: boolean;
+    headFaceBoxes: OnnxRegionBox[];
+  } {
+    if (!this.ready || this.latestTimestampMs < 0) {
+      return { boxes: [], ageMs: 0, hasPerson: false, headFaceBoxes: [] };
+    }
+    const refMs = this.latestCaptureMs >= 0 ? this.latestCaptureMs : this.latestTimestampMs;
+    const ageMs = Math.max(0, nowMs - refMs);
+    if (ageMs > maxAgeMs) {
+      return { boxes: [], ageMs: 0, hasPerson: false, headFaceBoxes: [] };
+    }
+    if (Math.abs(videoCurrentTime - this.latestVideoTime) > 0.2) {
+      return { boxes: [], ageMs: 0, hasPerson: false, headFaceBoxes: [] };
+    }
+    return {
+      boxes: this.latestBoxes,
+      ageMs,
+      hasPerson: this.latestHasPerson,
+      headFaceBoxes: this.latestHeadFaceBoxes,
+    };
+  }
+
+  /** 获取近期有效的 Head/Face 排除框（较手框允许更长窗口，避免异步间隙脸区闪烁消失） */
+  getRecentHeadFaceBoxes(
+    nowMs: number,
+    videoCurrentTime: number,
+    maxAgeMs = 450,
+  ): OnnxRegionBox[] {
     if (!this.ready || this.latestTimestampMs < 0) return [];
-    if (nowMs - this.latestTimestampMs > maxAgeMs) return [];
-    if (Math.abs(videoCurrentTime - this.latestVideoTime) > 0.2) return [];
-    return this.latestBoxes;
+    const refMs = this.latestCaptureMs >= 0 ? this.latestCaptureMs : this.latestTimestampMs;
+    if (Math.max(0, nowMs - refMs) > maxAgeMs) return [];
+    if (Math.abs(videoCurrentTime - this.latestVideoTime) > 0.35) return [];
+    return this.latestHeadFaceBoxes;
+  }
+
+  /** 获取仍新鲜可用的 ONNX 全向手框（超时或视频时间跳变则返回空） */
+  getFreshBoxes(nowMs: number, videoCurrentTime: number, maxAgeMs = 120): OnnxHandBox[] {
+    return this.getFreshResult(nowMs, videoCurrentTime, maxAgeMs).boxes;
   }
 
   reset(): void {
     this.latestBoxes = [];
+    this.latestHeadFaceBoxes = [];
+    this.latestHasPerson = false;
     this.latestTimestampMs = -1;
+    this.latestCaptureMs = -1;
     this.latestVideoTime = -1;
     this.lastRunStartMs = 0;
   }
