@@ -55,7 +55,7 @@ export class DemoTracker {
     return this.autoWave;
   }
 
-  step(nowMs: number, mappingMode: MappingMode, isCelebration: boolean): TrackingFrame {
+  step(nowMs: number, mappingMode: MappingMode, isCelebration: boolean, yearIsLeft = true): TrackingFrame {
     const dt =
       this.lastMs > 0 ? Math.min(0.08, Math.max(0.008, (nowMs - this.lastMs) / 1000)) : 1 / 60;
     this.lastMs = nowMs;
@@ -127,7 +127,7 @@ export class DemoTracker {
         id: 'demo-Left',
         personIndex: 0,
         anatomicalSide: 'Left',
-        label: sideToLabel('Left', mappingMode),
+        label: sideToLabel('Left', mappingMode, yearIsLeft),
         anchor: { x: leftWrist.x, y: Math.max(0.08, leftWrist.y - 0.015) },
         wrist: leftWrist,
         angle: (this.leftY - 0.45) * 0.85 - 0.1,
@@ -140,7 +140,7 @@ export class DemoTracker {
         id: 'demo-Right',
         personIndex: 0,
         anatomicalSide: 'Right',
-        label: sideToLabel('Right', mappingMode),
+        label: sideToLabel('Right', mappingMode, yearIsLeft),
         anchor: { x: rightWrist.x, y: Math.max(0.08, rightWrist.y - 0.015) },
         wrist: rightWrist,
         angle: -(this.rightY - 0.45) * 0.85 + 0.1,

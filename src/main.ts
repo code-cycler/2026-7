@@ -17,7 +17,7 @@ import { WaveDetector } from './utils/waveDetector.ts';
 import { DemoTracker } from './vision/demoTracker.ts';
 import { VisionTracker } from './vision/tracker.ts';
 
-const SETTINGS_KEY = 'six-seven-settings-v2';
+const SETTINGS_KEY = 'six-seven-settings-v3';
 
 const DEFAULT_SETTINGS: AppSettings = {
   themeId: 'cyber-lime',
@@ -26,7 +26,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   customSecondary: '#ff2e97',
   useCustomColors: false,
   filterMode: 'dark-neon',
-  mappingMode: 'left6-right7',
+  mappingMode: 'near-202-6', // 默认：靠近 202（屏左）的手表示 6
   mirror: true,
   stickerScale: 1.05,
   showSkeleton: false, // 默认隐藏肢体框架，画面更干净突出 6/7 贴纸
@@ -877,13 +877,19 @@ class SixSevenApp {
     });
 
     document.getElementById('btn-mapping')?.addEventListener('click', () => {
-      this.settings.mappingMode =
-        this.settings.mappingMode === 'left6-right7' ? 'left7-right6' : 'left6-right7';
+      const cur = this.settings.mappingMode;
+      if (cur === 'near-202-6') {
+        this.settings.mappingMode = 'left6-right7';
+        this.showToast(this.t.toastMapLeft6);
+      } else if (cur === 'left6-right7') {
+        this.settings.mappingMode = 'left7-right6';
+        this.showToast(this.t.toastMapLeft7);
+      } else {
+        this.settings.mappingMode = 'near-202-6';
+        this.showToast(this.t.toastMapNear202);
+      }
       saveSettings(this.settings);
       this.syncUiFromSettings();
-      this.showToast(
-        this.settings.mappingMode === 'left6-right7' ? this.t.toastMapLeft6 : this.t.toastMapLeft7,
-      );
     });
 
     document.getElementById('btn-year-pos')?.addEventListener('click', () => {
@@ -1260,7 +1266,11 @@ class SixSevenApp {
     const mapBtn = document.getElementById('btn-mapping');
     if (mapBtn) {
       mapBtn.textContent =
-        this.settings.mappingMode === 'left6-right7' ? this.t.mapLeft6Right7 : this.t.mapLeft7Right6;
+        this.settings.mappingMode === 'near-202-6'
+          ? this.t.mapNear202
+          : this.settings.mappingMode === 'left6-right7'
+            ? this.t.mapLeft6Right7
+            : this.t.mapLeft7Right6;
     }
 
     const yearPosBtn = document.getElementById('btn-year-pos');
@@ -1372,16 +1382,20 @@ class SixSevenApp {
 
     // 2. 获取追踪帧（摄像头实时推理 / 演示模式 / 待机背景）
     let frame: TrackingFrame;
+    const yearIsLeft =
+      this.settings.yearPlacement !== 'right' && this.settings.yearPlacement !== 'right-mid';
+
     if (this.mode === 'camera' || this.mode === 'video') {
       frame = this.vision.detect(this.video, nowMs, {
         maxPeople: this.settings.maxPeople,
         mirror: this.settings.mirror,
         mappingMode: this.settings.mappingMode,
+        yearIsLeft,
         framingMode: this.settings.framingMode,
         minDetectIntervalMs: lowFx ? 48 : 32,
       });
     } else if (this.mode === 'demo') {
-      frame = this.demo.step(nowMs, this.settings.mappingMode, clock.phase === 'celebration');
+      frame = this.demo.step(nowMs, this.settings.mappingMode, clock.phase === 'celebration', yearIsLeft);
     } else {
       frame = {
         source: 'demo',

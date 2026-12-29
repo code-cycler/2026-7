@@ -15,7 +15,7 @@ export type NewYearPhase =
   | 'countdown'    // 跨年倒数：10→1
   | 'celebration'; // 跨年狂欢：2026→2027 + 双手交替挥舞暴风雪
 
-export type MappingMode = 'left6-right7' | 'left7-right6';
+export type MappingMode = 'near-202-6' | 'left6-right7' | 'left7-right6';
 
 export interface Point2D {
   x: number; // 归一化坐标 0..1（已按镜像设置映射为最终屏幕方向）
@@ -41,6 +41,8 @@ export interface HandState {
   confidence: number;
   /** 垂直速度（正值向下，负值向上，单位：屏幕高度/秒） */
   vy: number;
+  /** 水平速度（正值向右，负值向左，单位：屏幕宽度/秒），用于前向预测跟手 */
+  vx?: number;
   /** 手掌全部关键点（21 点），用于荧光手部连线 */
   landmarks?: Point2D[];
   /** 最后更新时间（毫秒） */

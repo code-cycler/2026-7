@@ -694,21 +694,22 @@ export class SceneRenderer {
       ctx.fillStyle = grad;
       ctx.fillText(st.label, 0, 0);
 
-      // 小徽章：真实左/右手标识（+多人 P1/P2/P3）
-      const sideBadge = st.anatomicalSide === 'Left' ? 'L' : 'R';
-      const badgeText = frame.persons.length > 1 ? `P${st.personIndex + 1}·${sideBadge}` : sideBadge;
-      ctx.shadowBlur = 0;
-      ctx.font = '800 13px "Orbitron", system-ui, sans-serif';
-      const bw = ctx.measureText(badgeText).width + 16;
-      const by = digitSize * 0.48;
-      ctx.fillStyle = 'rgba(10, 10, 18, 0.78)';
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 1.5;
-      this.roundRect(ctx, -bw / 2, by - 11, bw, 22, 11);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = color;
-      ctx.fillText(badgeText, 0, by + 0.5);
+      // 多人同框时才显示 P1/P2/P3 小角标，默认单人保持极致干净（画面直观呈 [202] [6] [7]）
+      if (frame.persons.length > 1) {
+        const badgeText = `P${st.personIndex + 1}`;
+        ctx.shadowBlur = 0;
+        ctx.font = '800 13px "Orbitron", system-ui, sans-serif';
+        const bw = ctx.measureText(badgeText).width + 16;
+        const by = digitSize * 0.48;
+        ctx.fillStyle = 'rgba(10, 10, 18, 0.78)';
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.5;
+        this.roundRect(ctx, -bw / 2, by - 11, bw, 22, 11);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = color;
+        ctx.fillText(badgeText, 0, by + 0.5);
+      }
 
       ctx.restore();
     }

@@ -10,8 +10,12 @@ import {
   assignStablePersonIds,
   detectFramingMode,
   inferSideWithSpatialFallback,
+  isOutlierJump,
+  isValidHandGeometry,
   isWristRaisedNormalized,
   matchHandsToPoses,
+  predictPointWithDamping,
+  screenSideToLabel,
 } from '../src/vision/trackingMath.ts';
 import type { HandState, PersonPose } from '../src/types.ts';
 
@@ -313,4 +317,39 @@ test('isWristRaisedNormalized handles seated and hands-only low chest waves', ()
     isWristRaisedNormalized(undefined, undefined, { x: 0.3, y: 0.91 }, 0.2, false, 'hands-only', 0.1),
     true,
   );
+});
+
+test('screenSideToLabel defaults hand near 202 (screen-left) to 6', () => {
+  assert.equal(screenSideToLabel(true, 'near-202-6', true), '6');
+  assert.equal(screenSideToLabel(false, 'near-202-6', true), '7');
+  // 202 放右侧时，靠近 202 的屏幕右侧手变成 6
+  assert.equal(screenSideToLabel(false, 'near-202-6', false), '6');
+  assert.equal(screenSideToLabel(true, 'near-202-6', false), '7');
+});
+
+test('isValidHandGeometry rejects implausibly tiny or huge false positives', () => {
+  const makeHandLm = (palmLen: number, palmWidth: number) => {
+    const arr = new Array(21).fill(null).map(() => ({ x: 0.5, y: 0.5 }));
+    arr[0] = { x: 0.5, y: 0.6 };
+    arr[9] = { x: 0.5, y: 0.6 - palmLen };
+    arr[5] = { x: 0.5 - palmWidth * 0.5, y: 0.6 - palmLen };
+    arr[17] = { x: 0.5 + palmWidth * 0.5, y: 0.6 - palmLen };
+    return arr;
+  };
+  assert.equal(isValidHandGeometry(makeHandLm(0.12, 0.09)), true);
+  // 太小的背景噪声
+  assert.equal(isValidHandGeometry(makeHandLm(0.01, 0.01)), false);
+  // 过大铺满画面的误检
+  assert.equal(isValidHandGeometry(makeHandLm(0.45, 0.3)), false);
+});
+
+test('isOutlierJump and predictPointWithDamping prevent flying 6/7 artifacts', () => {
+  assert.equal(isOutlierJump({ x: 0.2, y: 0.5 }, { x: 0.8, y: 0.5 }, 0.033), true);
+  assert.equal(isOutlierJump({ x: 0.2, y: 0.5 }, { x: 0.24, y: 0.46 }, 0.033), false);
+
+  const pred = predictPointWithDamping({ x: 0.3, y: 0.5 }, 0, -2.0, 0.025, 10);
+  assert.ok(pred.y < 0.5 && pred.y > 0.41, `Expected smooth upward prediction, got ${pred.y}`);
+  // 撞边保护 + 最大单步限幅
+  const clamped = predictPointWithDamping({ x: 0.3, y: 0.08 }, 0, -10.0, 0.1, 0);
+  assert.ok(clamped.y >= 0.05);
 });

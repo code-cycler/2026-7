@@ -1,4 +1,4 @@
-import type { DetectedFraming, PersonPose, Point2D } from '../types.ts';
+import type { DetectedFraming, HandLabel, MappingMode, PersonPose, Point2D } from '../types.ts';
 
 /**
  * 速度自适应低通滤波器（One-Euro Filter）
@@ -78,6 +78,88 @@ export class OneEuroFilter2D {
 
 export function pointDist(a: Point2D, b: Point2D): number {
   return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+/**
+ * 几何拒识门控：剔除背景/衣服褶皱/脸部反光产生的过小或过大伪手掌。
+ */
+export function isValidHandGeometry(landmarks: Point2D[]): boolean {
+  if (landmarks.length < 18) return false;
+  const wrist = landmarks[0];
+  const indexMcp = landmarks[5];
+  const middleMcp = landmarks[9];
+  const pinkyMcp = landmarks[17];
+
+  // 手腕到中指掌指关节的掌长
+  const palmLen = pointDist(wrist, middleMcp);
+  if (palmLen < 0.022 || palmLen > 0.36) return false;
+
+  // 掌宽（食指根到小指根）与掌长比例合理性校验
+  const palmWidth = pointDist(indexMcp, pinkyMcp);
+  if (palmWidth < 0.014 || palmWidth > 0.34) return false;
+
+  const ratio = palmWidth / Math.max(0.001, palmLen);
+  if (ratio < 0.22 || ratio > 2.3) return false;
+
+  // 至少关键点在屏幕合理范围内
+  if (wrist.x < -0.04 || wrist.x > 1.04 || wrist.y < -0.04 || wrist.y > 1.04) return false;
+  return true;
+}
+
+/**
+ * 异常跳变拒识：检查某帧新坐标相对上一帧是否出现不可能的瞬间瞬移（防 6/7 乱飞）。
+ */
+export function isOutlierJump(prev: Point2D, next: Point2D, dtSec: number, maxSpeed = 3.2): boolean {
+  const safeDt = Math.max(0.016, Math.min(0.18, dtSec));
+  const maxAllowedDist = Math.max(0.16, Math.min(0.36, maxSpeed * safeDt + 0.08));
+  return pointDist(prev, next) > maxAllowedDist;
+}
+
+/**
+ * 带阻尼的恒速前向预测：
+ * - 用于 30 FPS 视觉推理之间的 60 FPS 渲染补帧，让 6/7 提前咬住手部运动，极度跟手
+ * - 也用于极短时间运动模糊漏检延续（速度按指数快速衰减，绝不飞出屏幕）
+ */
+export function predictPointWithDamping(
+  pt: Point2D,
+  vx: number,
+  vy: number,
+  dtSec: number,
+  damping = 10,
+): Point2D {
+  const safeDt = Math.max(0, Math.min(0.16, dtSec));
+  const effectiveDt = damping > 0 ? (1 - Math.exp(-damping * safeDt)) / damping : safeDt;
+  // 单步预测最大位移限制在 0.09 以内，杜绝过冲飞走
+  const dx = Math.max(-0.09, Math.min(0.09, vx * effectiveDt));
+  const dy = Math.max(-0.09, Math.min(0.09, vy * effectiveDt));
+  return {
+    x: Math.max(0.03, Math.min(0.97, pt.x + dx)),
+    y: Math.max(0.05, Math.min(0.95, pt.y + dy)),
+  };
+}
+
+/**
+ * 按「屏幕位置 / 靠近 202」分配 6 和 7：
+ * - 当 near-202-6 模式且 202 在左侧（默认）：屏幕左边手 = 6，右边手 = 7
+ * - 当 near-202-6 模式且 202 在右侧：靠近 202 的右边手 = 6，左边手 = 7
+ * - 只有 1 只手入镜时，按其与中线 centerX 的左右位置决定 6 或 7
+ * 相比区分人体解剖左右手，彻底消灭翻掌/镜像/模糊导致 6 与 7 互换的问题！
+ */
+export function screenSideToLabel(
+  isLeftOnScreen: boolean,
+  mappingMode: MappingMode,
+  yearIsLeft: boolean,
+): HandLabel {
+  if (mappingMode === 'near-202-6') {
+    if (yearIsLeft) {
+      return isLeftOnScreen ? '6' : '7';
+    }
+    return isLeftOnScreen ? '7' : '6';
+  }
+  if (mappingMode === 'left6-right7') {
+    return isLeftOnScreen ? '6' : '7';
+  }
+  return isLeftOnScreen ? '7' : '6';
 }
 
 /**

@@ -78,8 +78,10 @@ export interface Translations {
   secTracking: string;
   stickerSize: string;
   handMapping: string;
+  mapNear202: string;
   mapLeft6Right7: string;
   mapLeft7Right6: string;
+  toastMapNear202: string;
   yearPos: string;
   posLeft: string;
   posLeftBottom: string;
@@ -217,8 +219,10 @@ const ZH: Translations = {
   secTracking: '识别与贴纸',
   stickerSize: '贴纸大小',
   handMapping: '左右映射',
-  mapLeft6Right7: '左 6 / 右 7',
-  mapLeft7Right6: '左 7 / 右 6',
+  mapNear202: '靠近 202 为 6（推荐）',
+  mapLeft6Right7: '屏左 6 / 屏右 7',
+  mapLeft7Right6: '屏左 7 / 屏右 6',
+  toastMapNear202: '已切换：靠近 202 的手为 6',
   yearPos: '202 位置',
   posLeft: '左中',
   posLeftBottom: '左下',
@@ -374,8 +378,10 @@ const EN: Translations = {
   secTracking: 'Tracking & Stickers',
   stickerSize: 'Sticker Size',
   handMapping: 'Hand Map',
-  mapLeft6Right7: 'L: 6 / R: 7',
-  mapLeft7Right6: 'L: 7 / R: 6',
+  mapNear202: 'Near 202 = 6 (Auto)',
+  mapLeft6Right7: 'Left 6 / Right 7',
+  mapLeft7Right6: 'Left 7 / Right 6',
+  toastMapNear202: 'Mapped: hand closer to 202 is 6',
   yearPos: '202 Side',
   posLeft: 'Left Mid',
   posLeftBottom: 'Left Bottom',
