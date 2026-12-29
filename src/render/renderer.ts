@@ -888,9 +888,12 @@ export class SceneRenderer {
     lowFx: boolean,
   ): void {
     const isPortrait = height > width;
-    const topY = isPortrait ? Math.max(18, height * 0.026) : 18;
-    const timeSize = Math.max(22, Math.min(42, width * (isPortrait ? 0.064 : 0.03)));
-    const dateSize = Math.max(11, Math.round(timeSize * 0.34));
+    const isShortLandscape = !isPortrait && height <= 520;
+    const topY = isShortLandscape ? 8 : isPortrait ? Math.max(18, height * 0.026) : 18;
+    const timeSize = isShortLandscape
+      ? Math.max(16, Math.min(26, height * 0.062))
+      : Math.max(22, Math.min(42, width * (isPortrait ? 0.064 : 0.03)));
+    const dateSize = Math.max(10, Math.round(timeSize * 0.34));
 
     ctx.save();
     ctx.textAlign = 'center';
@@ -986,25 +989,51 @@ export class SceneRenderer {
     lowFx: boolean,
   ): void {
     const isPortrait = height > width;
-    const txt = '2026 → 2027';
-    // 自适应测量文本宽度，避免「像素街机」等宽体艺术字溢出屏幕两侧
-    let fittedSize = Math.min(width * 0.095, height * 0.105, 92);
+    const isShortLandscape = !isPortrait && height <= 520;
+    const leftTxt = '2026';
+    const rightTxt = '2027';
+
+    // 精确测量三段宽度（2026 + 矢量居中箭头 + 2027），自适应不溢出屏幕
+    let fittedSize = isShortLandscape
+      ? Math.min(width * 0.08, height * 0.145, 58)
+      : Math.min(width * 0.095, height * 0.105, 92);
     ctx.font = `${font.weight} ${Math.round(fittedSize)}px ${font.family}`;
-    const maxAllowedW = width * 0.78;
-    const measuredW = ctx.measureText(txt).width;
-    if (measuredW > maxAllowedW && measuredW > 0) {
-      fittedSize = Math.max(22, fittedSize * (maxAllowedW / measuredW));
+    const gapRatio = 0.28;
+    const arrowRatio = 0.62;
+    const rawTotalW =
+      ctx.measureText(leftTxt).width +
+      ctx.measureText(rightTxt).width +
+      fittedSize * (arrowRatio + gapRatio * 2);
+    const maxAllowedW = width * (isShortLandscape ? 0.72 : 0.78);
+    if (rawTotalW > maxAllowedW && rawTotalW > 0) {
+      fittedSize = Math.max(20, fittedSize * (maxAllowedW / rawTotalW));
+      ctx.font = `${font.weight} ${Math.round(fittedSize)}px ${font.family}`;
     }
     const size = fittedSize;
+    const wLeft = ctx.measureText(leftTxt).width;
+    const wRight = ctx.measureText(rightTxt).width;
+    const gap = size * gapRatio;
+    const arrowW = size * arrowRatio;
+    const totalW = wLeft + gap + arrowW + gap + wRight;
 
-    // 定位在「顶部日期时间胶囊」与「左中 202」之间的黄金区域，互不遮挡
-    const topY = isPortrait ? Math.max(18, height * 0.026) : 18;
-    const timeSize = Math.max(22, Math.min(42, width * (isPortrait ? 0.064 : 0.03)));
-    const dateSize = Math.max(11, Math.round(timeSize * 0.34));
-    const clockBottomY = topY + dateSize + timeSize + 38;
+    // 定位在「顶部日期时间胶囊」与「左中 202」之间的黄金区域，手机横屏同样紧凑居中
+    const topY = isShortLandscape ? 8 : isPortrait ? Math.max(18, height * 0.026) : 18;
+    const timeSize = isShortLandscape
+      ? Math.max(16, Math.min(26, height * 0.062))
+      : Math.max(22, Math.min(42, width * (isPortrait ? 0.064 : 0.03)));
+    const dateSize = Math.max(10, Math.round(timeSize * 0.34));
+    const clockBottomY = topY + dateSize + timeSize + (isShortLandscape ? 26 : 38);
     const yearTopY = height * (isPortrait ? 0.46 : 0.5) - Math.min(width * 0.09, 90) * 0.6;
     const idealMidY = (clockBottomY + yearTopY) * 0.5;
-    const bannerY = Math.max(clockBottomY + size * 0.68, Math.min(height * 0.31, idealMidY));
+    const bannerY = isShortLandscape
+      ? Math.max(clockBottomY + size * 0.62, Math.min(height * 0.34, idealMidY + 6))
+      : Math.max(clockBottomY + size * 0.68, Math.min(height * 0.31, idealMidY));
+
+    // 左右完全对称：以 totalW/2 为原点展开
+    const startX = -totalW * 0.5;
+    const leftCenterX = startX + wLeft * 0.5;
+    const arrowCenterX = startX + wLeft + gap + arrowW * 0.5;
+    const rightCenterX = startX + wLeft + gap + arrowW + gap + wRight * 0.5;
 
     ctx.save();
     ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
@@ -1017,23 +1046,65 @@ export class SceneRenderer {
     ctx.textBaseline = 'middle';
     if (!lowFx) {
       ctx.shadowColor = palette.primary;
-      ctx.shadowBlur = 24;
+      ctx.shadowBlur = 20;
     }
-    ctx.lineWidth = Math.max(6, size * 0.1);
-    ctx.strokeStyle = 'rgba(0,0,0,0.85)';
-    ctx.strokeText(txt, 0, 0);
 
-    const g = ctx.createLinearGradient(-width * 0.25, 0, width * 0.25, 0);
-    g.addColorStop(0, palette.primary);
-    g.addColorStop(0.5 + Math.sin(timeSec * 4) * 0.15, '#ffffff');
-    g.addColorStop(1, palette.secondary);
-    ctx.fillStyle = g;
-    ctx.fillText(txt, 0, 0);
+    // 1) 左侧 2026
+    const gLeft = ctx.createLinearGradient(leftCenterX - wLeft * 0.5, 0, leftCenterX + wLeft * 0.5, 0);
+    gLeft.addColorStop(0, palette.primary);
+    gLeft.addColorStop(1, '#ffffff');
+    ctx.lineWidth = Math.max(5, size * 0.1);
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = 'rgba(0,0,0,0.86)';
+    ctx.strokeText(leftTxt, leftCenterX, 0);
+    ctx.fillStyle = gLeft;
+    ctx.fillText(leftTxt, leftCenterX, 0);
 
-    ctx.font = '800 15px "Orbitron", "PingFang SC", system-ui, sans-serif';
+    // 2) 中间矢量箭头：严格上下左右居中 (arrowCenterX, 0)，不受任何艺术字体基线偏移影响！
+    const shaftHalf = arrowW * 0.42;
+    const headLen = arrowW * 0.42;
+    const headHalfH = size * 0.25;
+    const shaftHalfH = size * 0.085;
+    const aLeft = arrowCenterX - shaftHalf;
+    const aRight = arrowCenterX + shaftHalf;
+    const aNeck = aRight - headLen;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(aLeft, -shaftHalfH);
+    ctx.lineTo(aNeck, -shaftHalfH);
+    ctx.lineTo(aNeck, -headHalfH);
+    ctx.lineTo(aRight, 0);
+    ctx.lineTo(aNeck, headHalfH);
+    ctx.lineTo(aNeck, shaftHalfH);
+    ctx.lineTo(aLeft, shaftHalfH);
+    ctx.closePath();
+
+    const arrowGrad = ctx.createLinearGradient(aLeft, 0, aRight, 0);
+    arrowGrad.addColorStop(0, palette.primary);
+    arrowGrad.addColorStop(0.5 + Math.sin(timeSec * 4) * 0.12, '#ffffff');
+    arrowGrad.addColorStop(1, palette.secondary);
+    ctx.lineWidth = Math.max(3, size * 0.06);
+    ctx.strokeStyle = 'rgba(0,0,0,0.86)';
+    ctx.stroke();
+    ctx.fillStyle = arrowGrad;
+    ctx.fill();
+    ctx.restore();
+
+    // 3) 右侧 2027
+    const gRight = ctx.createLinearGradient(rightCenterX - wRight * 0.5, 0, rightCenterX + wRight * 0.5, 0);
+    gRight.addColorStop(0, '#ffffff');
+    gRight.addColorStop(1, palette.secondary);
+    ctx.strokeStyle = 'rgba(0,0,0,0.86)';
+    ctx.strokeText(rightTxt, rightCenterX, 0);
+    ctx.fillStyle = gRight;
+    ctx.fillText(rightTxt, rightCenterX, 0);
+
+    // 4) 副标题
+    ctx.font = `800 ${isShortLandscape ? 11 : 15}px "Orbitron", "PingFang SC", system-ui, sans-serif`;
     ctx.shadowBlur = lowFx ? 0 : 10;
     ctx.fillStyle = palette.accent;
-    ctx.fillText(t.canvasBannerSubtitle, 0, size * 0.74);
+    ctx.fillText(t.canvasBannerSubtitle, 0, size * (isShortLandscape ? 0.8 : 0.74));
     ctx.restore();
   }
 
@@ -1048,18 +1119,20 @@ export class SceneRenderer {
     t: Translations,
     lowFx: boolean,
   ): void {
-    // 得分 / Combo / 评级（动态加宽 HUD 面板，避免 6 位数高分与高连击重叠）
+    // 得分 / Combo / 评级（动态加宽 HUD 面板，手机横屏自动紧凑贴左下避免遮挡）
     const isPortrait = height > width;
-    const barW = Math.min(316, width * (isPortrait ? 0.62 : 0.28));
-    const x = isPortrait ? 16 : 26;
-    const y = isPortrait ? height - 150 : height - 122;
+    const isShortLandscape = !isPortrait && height <= 520;
+    const barW = isShortLandscape ? Math.min(238, width * 0.32) : Math.min(316, width * (isPortrait ? 0.62 : 0.28));
+    const barH = isShortLandscape ? 66 : 82;
+    const x = isPortrait ? 16 : isShortLandscape ? 14 : 26;
+    const y = isShortLandscape ? height - 118 : isPortrait ? height - 150 : height - 122;
 
     ctx.save();
     // 面板背景
     ctx.fillStyle = 'rgba(8, 9, 18, 0.62)';
     ctx.strokeStyle = this.hexToRgba(wave.isAlternating ? palette.primary : palette.accent, 0.42);
     ctx.lineWidth = 1.2;
-    this.roundRect(ctx, x, y, barW, 82, 16);
+    this.roundRect(ctx, x, y, barW, barH, isShortLandscape ? 12 : 16);
     ctx.fill();
     ctx.stroke();
 
@@ -1105,18 +1178,18 @@ export class SceneRenderer {
     // 得分 / Combo / 评级
     const grade = computeRhythmGrade(wave.score);
     ctx.textAlign = 'left';
-    ctx.font = `700 13px "Orbitron", ${font.family}`;
+    ctx.font = `700 ${isShortLandscape ? 11 : 13}px "Orbitron", ${font.family}`;
     ctx.fillStyle = '#ffffff';
-    ctx.fillText(`SCORE ${wave.score}`, x + 14, y + 60);
+    ctx.fillText(`SCORE ${wave.score}`, x + 14, y + (isShortLandscape ? 49 : 60));
 
     ctx.textAlign = 'right';
     ctx.fillStyle = wave.combo >= 8 ? palette.secondary : palette.accent;
-    ctx.fillText(`${wave.combo > 1 ? `${wave.combo} COMBO · ` : ''}${grade}`, x + barW - 14, y + 60);
+    ctx.fillText(`${wave.combo > 1 ? `${wave.combo} COMBO · ` : ''}${grade}`, x + barW - 14, y + (isShortLandscape ? 49 : 60));
 
     ctx.font = '600 10px "Orbitron", system-ui, sans-serif';
     ctx.textAlign = 'left';
     ctx.fillStyle = this.hexToRgba('#ffffff', 0.55);
-    ctx.fillText(`${t.canvasBestLabel} ${wave.bestScore}`, x + 14, y + 75);
+    ctx.fillText(`${t.canvasBestLabel} ${wave.bestScore}`, x + 14, y + (isShortLandscape ? 60 : 75));
 
     ctx.restore();
   }
