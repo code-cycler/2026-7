@@ -143,7 +143,13 @@ export function dedupeHandsSpatial(
     }
     let tooClose = false;
     for (const k of kept) {
-      if (pointDist(h.anchor, k.anchor) < minDist || pointDist(h.wrist, k.wrist) < minDist * 0.85) {
+      // 多人肩并肩时，不同人的异侧手可能靠得比较近；仅对同人重复或极近重叠执行强去重
+      const effectiveMinDist =
+        !enforceSinglePair && h.personIndex !== k.personIndex ? minDist * 0.52 : minDist;
+      if (
+        pointDist(h.anchor, k.anchor) < effectiveMinDist ||
+        pointDist(h.wrist, k.wrist) < effectiveMinDist * 0.85
+      ) {
         tooClose = true;
         break;
       }

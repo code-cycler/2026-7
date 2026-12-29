@@ -359,6 +359,12 @@ test('dedupeHandsSpatial eliminates duplicate 6/7 artifacts for a single person'
   // 多人模式：剔除重叠副本 h6Dup，保留距离足够远的 h6Far
   const multiResult = dedupeHandsSpatial([h6High, h6Dup, h6Far, h7High], 0.14, false);
   assert.equal(multiResult.length, 3);
+
+  // 三人肩并肩近距：不同人的异侧手距离仅 0.085，跨人模式必须同时保留两人双手
+  const p0Right: HandState = { ...makeHand('p0-Right', 'Right', '7', 0.5, 0, 100), personIndex: 0, anchor: { x: 0.36, y: 0.5 }, wrist: { x: 0.36, y: 0.52 }, confidence: 0.85 };
+  const p1Left: HandState = { ...makeHand('p1-Left', 'Left', '6', 0.5, 0, 100), personIndex: 1, anchor: { x: 0.445, y: 0.5 }, wrist: { x: 0.445, y: 0.52 }, confidence: 0.82 };
+  const trioResult = dedupeHandsSpatial([p0Right, p1Left], 0.11, false);
+  assert.equal(trioResult.length, 2);
 });
 
 test('isOutlierJump and predictPointWithDamping prevent flying 6/7 artifacts', () => {

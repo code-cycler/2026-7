@@ -39,12 +39,13 @@ const POSE_MODEL_URL =
 const HAND_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
-// 平衡拒识、抗模糊与流畅度：默认弹性容量优先保障高帧率
-const MIN_POSE_VISIBILITY = 0.3;
-const COASTING_MAX_MS = 220;
-const UNLIMITED_MAX_POSES = 4;
-const UNLIMITED_MAX_HANDS = 8;
-const INFER_MAX_DIM = 384; // 降采样到 384px 喂给 MediaPipe，像素传输降 85%+，画布仍渲染原始高清视频！
+// 平衡拒识、抗模糊、多人检出与流畅度
+const MIN_POSE_VISIBILITY = 0.28;
+const COASTING_MAX_MS = 240;
+const UNLIMITED_MAX_POSES = 5;
+const UNLIMITED_MAX_HANDS = 10;
+const INFER_DIM_SINGLE = 384; // 单人/竖屏极速降采样
+const INFER_DIM_MULTI = 512;  // 横屏/多人自动抬升分辨率，确保远景小手 21 点清晰检出！
 
 interface PrevHandRecord {
   wrist: Point2D;
@@ -247,11 +248,14 @@ export class VisionTracker {
     const vw = video.videoWidth;
     const vh = video.videoHeight;
     if (vw <= 0 || vh <= 0) return video;
-    // 若视频本身已经足够小，直接传原视频省一次拷贝
-    const maxSide = Math.max(vw, vh);
-    if (maxSide <= INFER_MAX_DIM) return video;
 
-    const scale = INFER_MAX_DIM / maxSide;
+    // 横屏宽画幅或已检测到多人时自动升级到 512px 推理，单人竖屏保持 384px 极速流畅！
+    const isMultiOrWide = vw > vh || this.trackedPersons.length >= 2;
+    const targetMaxDim = isMultiOrWide ? INFER_DIM_MULTI : INFER_DIM_SINGLE;
+    const maxSide = Math.max(vw, vh);
+    if (maxSide <= targetMaxDim) return video;
+
+    const scale = targetMaxDim / maxSide;
     const tw = Math.max(128, Math.round(vw * scale));
     const th = Math.max(128, Math.round(vh * scale));
     if (!this.inferCanvas) {
@@ -295,12 +299,28 @@ export class VisionTracker {
         const predictedHands = this.lastFrame.hands.map((h) => {
           const predAnchor = predictPointWithDamping(h.anchor, h.vx ?? 0, h.vy, leadSec, 10);
           const predWrist = predictPointWithDamping(h.wrist, h.vx ?? 0, h.vy, leadSec, 10);
-          // 高速挥舞时优先吸向真实帧差运动像素质心（彻底解决残影跟丢！）
+          // 高速挥舞时优先吸向真实帧差运动像素质心（以该手所在人体的真实中心为准，支持左右横跳！）
           if (Math.abs(h.vy) > 0.65) {
+            const owner = this.lastFrame?.persons.find((p) => p.personIndex === h.personIndex);
+            const ownerCx =
+              owner?.leftShoulder && owner?.rightShoulder
+                ? (owner.leftShoulder.x + owner.rightShoulder.x) * 0.5
+                : owner?.nose?.x ?? 0.5;
+            const isMulti = (this.lastFrame?.persons.length ?? 0) >= 2;
             const isLeftSlot = h.anatomicalSide === 'Left';
-            const minX = isLeftSlot ? 0 : 0.48;
-            const maxX = isLeftSlot ? 0.52 : 1;
-            const mc = this.motion.findMotionCentroid(predAnchor, 0.2, 0.28, minX, maxX);
+            const radiusX = isMulti ? 0.12 : 0.2;
+            const radiusY = isMulti ? 0.22 : 0.28;
+            const minX = isMulti
+              ? Math.max(0, predAnchor.x - radiusX)
+              : isLeftSlot
+                ? 0
+                : Math.max(0, ownerCx - 0.04);
+            const maxX = isMulti
+              ? Math.min(1, predAnchor.x + radiusX)
+              : isLeftSlot
+                ? Math.min(1, ownerCx + 0.04)
+                : 1;
+            const mc = this.motion.findMotionCentroid(predAnchor, radiusX, radiusY, minX, maxX);
             if (mc && mc.energy > 0.16) {
               const blend = Math.min(0.75, 0.35 + mc.energy * 0.45);
               return {
@@ -807,11 +827,13 @@ export class VisionTracker {
     }
 
     // 4) 短暂失联「帧差运动质心磁铁追踪 + 阻尼预测延续」（专治高速挥舞残影漏检！）
-    //    仅在单人或已确认真实手掌失联 <= 220ms 时触发，先用真实运动像素质心定位！
+    //    支持多人各自围绕自己的躯干中线独立搜索，避免相邻朋友的手互相干扰！
     const enforceSinglePair = opts.maxPeople === 1 || persons.length <= 1;
+    const isMultiScene = persons.length >= 2;
+    const seenCoastingKeys = new Set<string>(hands.map((h) => h.id));
     const seenCoastingLabels = new Set<HandLabel>(hands.map((h) => h.label));
     for (const [k, rec] of this.prevHands.entries()) {
-      if (activeHandIds.has(k)) continue;
+      if (activeHandIds.has(k) || seenCoastingKeys.has(k)) continue;
       const ageMs = nowMs - rec.lastSeenMs;
       if (ageMs <= COASTING_MAX_MS && rec.raised && rec.seenStreak >= 2) {
         const lbl = sideToLabel(rec.slotSide, opts.mappingMode, yearIsLeft);
@@ -824,15 +846,26 @@ export class VisionTracker {
         let predVx = rec.vx * decay;
         let predVy = rec.vy * decay;
 
-        // 帧差运动能量磁铁吸附：手挥到糊成残影时，像素帧差信号反而是最强的！
-        const centerX =
-          persons[0]?.leftShoulder && persons[0]?.rightShoulder
-            ? (persons[0].leftShoulder.x + persons[0].rightShoulder.x) * 0.5
-            : 0.5;
+        // 按该手所属人体的真实中线划定搜索区（支持单人左右横跳 + 多人肩并肩不串手）
+        const owner = persons.find((p) => p.personIndex === rec.personIndex);
+        const ownerCx =
+          owner?.leftShoulder && owner?.rightShoulder
+            ? (owner.leftShoulder.x + owner.rightShoulder.x) * 0.5
+            : owner?.nose?.x ?? 0.5;
         const isLeftSlot = rec.slotSide === 'Left';
-        const minX = enforceSinglePair ? (isLeftSlot ? 0 : centerX - 0.03) : Math.max(0, rec.anchor.x - 0.22);
-        const maxX = enforceSinglePair ? (isLeftSlot ? centerX + 0.03 : 1) : Math.min(1, rec.anchor.x + 0.22);
-        const mc = this.motion.findMotionCentroid(predAnchor, 0.24, 0.34, minX, maxX);
+        const roiRx = isMultiScene ? Math.min(0.13, (owner?.shoulderWidth ?? 0.2) * 0.65) : 0.24;
+        const roiRy = isMultiScene ? 0.24 : 0.34;
+        const minX = enforceSinglePair
+          ? isLeftSlot
+            ? 0
+            : Math.max(0, ownerCx - 0.04)
+          : Math.max(0, rec.anchor.x - roiRx);
+        const maxX = enforceSinglePair
+          ? isLeftSlot
+            ? Math.min(1, ownerCx + 0.04)
+            : 1
+          : Math.min(1, rec.anchor.x + roiRx);
+        const mc = this.motion.findMotionCentroid(predAnchor, roiRx, roiRy, minX, maxX);
         if (mc && mc.energy > 0.14 && Number.isFinite(mc.point.x) && Number.isFinite(mc.point.y)) {
           const pull = Math.min(0.88, 0.48 + mc.energy * 0.42);
           const nextX = predAnchor.x + (mc.point.x - predAnchor.x) * pull;
@@ -850,6 +883,7 @@ export class VisionTracker {
           rec.vy = predVy;
         }
 
+        seenCoastingKeys.add(k);
         seenCoastingLabels.add(lbl);
         hands.push({
           id: k,
@@ -870,8 +904,9 @@ export class VisionTracker {
       }
     }
 
-    // 5) 最终全局 Spatial NMS 去重 + 单人硬上限锁（根治「一个人两只手出现多个 6/7」！）
-    const finalHands = dedupeHandsSpatial(hands, 0.14, enforceSinglePair);
+    // 5) 最终全局 Spatial NMS 去重 + 单人硬上限锁（多人模式下自动缩小跨人去重半径，不误删相邻朋友的手！）
+    const nmsMinDist = enforceSinglePair ? 0.13 : 0.11;
+    const finalHands = dedupeHandsSpatial(hands, nmsMinDist, enforceSinglePair);
 
     this.statusText =
       persons.length > 0

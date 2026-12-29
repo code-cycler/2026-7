@@ -73,12 +73,25 @@ export class MotionTracker {
     if (this.prevLuma) {
       const prev = this.prevLuma;
       const diff = this.diffMap;
+      let activeCount = 0;
       for (let i = 0; i < total; i++) {
         const d = Math.abs(currLuma[i] - prev[i]);
         // 阈值 18 过滤摄像头暗光噪点与轻微压缩抖动
-        diff[i] = d > 18 ? d : 0;
+        if (d > 18) {
+          diff[i] = d;
+          activeCount += 1;
+        } else {
+          diff[i] = 0;
+        }
       }
-      this.ready = true;
+      // 全局光照/自动曝光突变保护（如走廊灯光闪烁发绿）：
+      // 若整屏超过 42% 像素同时剧变，直接清空本帧差分避免拉偏 6/7 贴纸
+      if (activeCount / total > 0.42) {
+        diff.fill(0);
+        this.ready = false;
+      } else {
+        this.ready = true;
+      }
     }
 
     this.prevLuma = currLuma;
