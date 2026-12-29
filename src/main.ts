@@ -17,7 +17,7 @@ import { WaveDetector } from './utils/waveDetector.ts';
 import { DemoTracker } from './vision/demoTracker.ts';
 import { VisionTracker } from './vision/tracker.ts';
 
-const SETTINGS_KEY = 'six-seven-settings-v1';
+const SETTINGS_KEY = 'six-seven-settings-v2';
 
 const DEFAULT_SETTINGS: AppSettings = {
   themeId: 'cyber-lime',
@@ -29,7 +29,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   mappingMode: 'left6-right7',
   mirror: true,
   stickerScale: 1.05,
-  showSkeleton: true,
+  showSkeleton: false, // 默认隐藏肢体框架，画面更干净突出 6/7 贴纸
   showTrails: true,
   showRhythmHud: true,
   maxPeople: 2,
@@ -110,8 +110,10 @@ function createAppMarkup(t: Translations): string {
         <p class="hero-subtitle" id="hero-subtitle">${t.heroSubtitleHtml}</p>
         <div class="start-actions">
           <button class="btn btn-primary" id="btn-start-camera" type="button">${t.btnStartCamera}</button>
+          <button class="btn btn-ghost" id="btn-start-video" type="button">${t.btnImportVideo}</button>
           <button class="btn btn-ghost" id="btn-start-demo" type="button">${t.btnStartDemo}</button>
         </div>
+        <input type="file" id="video-file-input" accept="video/*" hidden />
         <div class="privacy-note" id="privacy-note">${t.privacyNote}</div>
         <button class="mobile-launch-link" id="btn-mobile-overlay" type="button">📱 ${t.btnMobileOpen}</button>
         <div class="start-error" id="start-error"></div>
@@ -127,10 +129,19 @@ function createAppMarkup(t: Translations): string {
         <button class="demo-wave-btn" id="btn-demo-cam" type="button">${t.demoCamBtn}</button>
       </div>
 
+      <!-- 视频模式轻量控制条 -->
+      <div class="video-pad" id="video-pad">
+        <button class="demo-wave-btn" id="btn-video-play" type="button">${t.videoPause}</button>
+        <button class="demo-wave-btn" id="btn-video-mute" type="button">${t.videoMute}</button>
+        <button class="demo-wave-btn" id="btn-video-reimport" type="button">${t.btnImportShort}</button>
+        <button class="demo-wave-btn" id="btn-video-cam" type="button">${t.demoCamBtn}</button>
+      </div>
+
       <!-- 底部快捷 Dock -->
       <nav class="dock" id="dock" aria-label="Controls">
         <button class="dock-btn highlight" id="btn-sim-ny" type="button">${t.dockSimCountdown}</button>
         <button class="dock-btn" id="btn-open-drawer" type="button">${t.dockStyle}</button>
+        <button class="dock-btn" id="btn-import-dock" type="button">${t.btnImportShort}</button>
         <button class="dock-btn" id="btn-snap" type="button">${t.dockSnap}</button>
         <button class="dock-btn" id="btn-record" type="button">${t.dockRecord}</button>
         <button class="dock-btn" id="btn-sound" type="button">${t.dockSoundOff}</button>
@@ -283,8 +294,10 @@ class SixSevenApp {
     countdownDurationSec: 10,
   };
 
-  private mode: 'idle' | 'camera' | 'demo' = 'idle';
+  private mode: 'idle' | 'camera' | 'video' | 'demo' = 'idle';
   private mediaStream: MediaStream | null = null;
+  private importedVideoUrl: string | null = null;
+  private savedMirrorBeforeVideo: boolean | null = null;
   private rafId = 0;
   private lastFrameMs = 0;
   private lastPhase: NewYearPhase = 'standby';
@@ -326,6 +339,8 @@ class SixSevenApp {
   private drawer!: HTMLElement;
   private toast!: HTMLElement;
   private demoPad!: HTMLElement;
+  private videoPad!: HTMLElement;
+  private videoFileInput!: HTMLInputElement;
 
   mount(): void {
     const root = document.getElementById('app');
@@ -346,6 +361,8 @@ class SixSevenApp {
     this.drawer = document.getElementById('drawer')!;
     this.toast = document.getElementById('toast')!;
     this.demoPad = document.getElementById('demo-pad')!;
+    this.videoPad = document.getElementById('video-pad')!;
+    this.videoFileInput = document.getElementById('video-file-input') as HTMLInputElement;
 
     this.bindEvents();
     this.handleResize();
@@ -397,7 +414,13 @@ class SixSevenApp {
     setText('hero-kicker', t.heroKicker);
     setHtml('hero-subtitle', t.heroSubtitleHtml);
     setText('btn-start-camera', t.btnStartCamera);
+    setText('btn-start-video', t.btnImportVideo);
     setText('btn-start-demo', t.btnStartDemo);
+    setText('btn-import-dock', t.btnImportShort);
+    setText('btn-video-reimport', t.btnImportShort);
+    setText('btn-video-cam', t.demoCamBtn);
+    setText('btn-video-play', this.video && this.video.paused ? t.videoPlay : t.videoPause);
+    setText('btn-video-mute', this.video && !this.video.muted ? t.videoUnmute : t.videoMute);
     setText('privacy-note', t.privacyNote);
 
     for (const id of ['btn-lang-overlay', 'btn-lang-dock', 'btn-lang-drawer']) {
@@ -574,6 +597,43 @@ class SixSevenApp {
       this.startDemoMode();
     });
 
+    for (const id of ['btn-start-video', 'btn-import-dock', 'btn-video-reimport']) {
+      document.getElementById(id)?.addEventListener('click', () => {
+        this.sound.unlock();
+        this.videoFileInput.value = '';
+        this.videoFileInput.click();
+      });
+    }
+
+    this.videoFileInput.addEventListener('change', () => {
+      const file = this.videoFileInput.files?.[0];
+      if (file) {
+        void this.startVideoFileMode(file);
+      }
+    });
+
+    document.getElementById('btn-video-play')?.addEventListener('click', () => {
+      if (this.mode !== 'video') return;
+      if (this.video.paused) {
+        void this.video.play();
+      } else {
+        this.video.pause();
+      }
+      const playBtn = document.getElementById('btn-video-play');
+      if (playBtn) playBtn.textContent = this.video.paused ? this.t.videoPlay : this.t.videoPause;
+    });
+
+    document.getElementById('btn-video-mute')?.addEventListener('click', () => {
+      if (this.mode !== 'video') return;
+      this.video.muted = !this.video.muted;
+      const muteBtn = document.getElementById('btn-video-mute');
+      if (muteBtn) muteBtn.textContent = this.video.muted ? this.t.videoMute : this.t.videoUnmute;
+    });
+
+    document.getElementById('btn-video-cam')?.addEventListener('click', () => {
+      void this.startCameraMode();
+    });
+
     document.getElementById('btn-demo-cam')?.addEventListener('click', () => {
       void this.startCameraMode();
     });
@@ -731,7 +791,7 @@ class SixSevenApp {
         this.settings.maxPeople = count;
         saveSettings(this.settings);
         this.syncUiFromSettings();
-        if (this.mode === 'camera') {
+        if (this.mode === 'camera' || this.mode === 'video') {
           this.showToast(this.t.toastSwitchPeople(count));
           void this.vision.init(
             count,
@@ -876,7 +936,12 @@ class SixSevenApp {
     }
 
     try {
-      this.stopCameraStream();
+      this.releaseVideoSource();
+      if (this.savedMirrorBeforeVideo !== null) {
+        this.settings.mirror = this.savedMirrorBeforeVideo;
+        this.savedMirrorBeforeVideo = null;
+        this.syncUiFromSettings();
+      }
       this.statusText.textContent = this.t.requestingCamera;
       const isMobile = window.innerWidth <= 768 || navigator.maxTouchPoints > 0;
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -889,12 +954,15 @@ class SixSevenApp {
         },
       });
       this.mediaStream = stream;
+      this.video.loop = false;
+      this.video.muted = true;
       this.video.srcObject = stream;
       await this.video.play();
 
       this.mode = 'camera';
       this.startOverlay.classList.add('hidden');
       this.demoPad.classList.remove('visible');
+      this.videoPad.classList.remove('visible');
       this.statusDot.className = 'status-dot live';
 
       await this.vision.init(
@@ -919,21 +987,87 @@ class SixSevenApp {
     }
   }
 
+  private async startVideoFileMode(file: File): Promise<void> {
+    this.startError.classList.remove('visible');
+    try {
+      this.releaseVideoSource();
+      const url = URL.createObjectURL(file);
+      this.importedVideoUrl = url;
+
+      this.video.srcObject = null;
+      this.video.src = url;
+      this.video.loop = true;
+      this.video.muted = true;
+      this.video.playsInline = true;
+      await this.video.play();
+
+      // 导入的成片视频默认关闭镜像，保留原画面左右方向
+      if (this.savedMirrorBeforeVideo === null) {
+        this.savedMirrorBeforeVideo = this.settings.mirror;
+      }
+      this.settings.mirror = false;
+
+      this.mode = 'video';
+      this.startOverlay.classList.add('hidden');
+      this.demoPad.classList.remove('visible');
+      this.videoPad.classList.add('visible');
+      this.statusDot.className = 'status-dot live';
+      this.syncUiFromSettings();
+
+      const playBtn = document.getElementById('btn-video-play');
+      const muteBtn = document.getElementById('btn-video-mute');
+      if (playBtn) playBtn.textContent = this.t.videoPause;
+      if (muteBtn) muteBtn.textContent = this.t.videoMute;
+
+      await this.vision.init(
+        this.settings.maxPeople,
+        (msg) => {
+          this.statusText.textContent = msg;
+        },
+        {
+          loadingWasm: this.t.visionLoadingWasm,
+          loadingPose: this.t.visionLoadingPose,
+          loadingHand: this.t.visionLoadingHand,
+          ready: this.t.visionReady,
+          failedPrefix: this.t.visionFailedPrefix,
+        },
+      );
+      this.showToast(this.t.videoLoadedToast);
+    } catch {
+      this.showToast(this.t.videoLoadFailToast);
+      this.startError.textContent = this.t.videoLoadFailToast;
+      this.startError.classList.add('visible');
+    }
+  }
+
   private startDemoMode(): void {
-    this.stopCameraStream();
+    this.releaseVideoSource();
+    if (this.savedMirrorBeforeVideo !== null) {
+      this.settings.mirror = this.savedMirrorBeforeVideo;
+      this.savedMirrorBeforeVideo = null;
+      this.syncUiFromSettings();
+    }
     this.mode = 'demo';
     this.demo.setAutoWave(true);
     this.startOverlay.classList.add('hidden');
     this.demoPad.classList.add('visible');
+    this.videoPad.classList.remove('visible');
     this.statusDot.className = 'status-dot demo';
     this.updateDemoToggleLabel();
     this.showToast(this.t.demoEnteredToast);
   }
 
-  private stopCameraStream(): void {
+  private releaseVideoSource(): void {
     if (this.mediaStream) {
       for (const track of this.mediaStream.getTracks()) track.stop();
       this.mediaStream = null;
+    }
+    if (this.importedVideoUrl) {
+      this.video.pause();
+      this.video.removeAttribute('src');
+      this.video.load();
+      URL.revokeObjectURL(this.importedVideoUrl);
+      this.importedVideoUrl = null;
     }
   }
 
@@ -1194,7 +1328,7 @@ class SixSevenApp {
 
     // 2. 获取追踪帧（摄像头实时推理 / 演示模式 / 待机背景）
     let frame: TrackingFrame;
-    if (this.mode === 'camera') {
+    if (this.mode === 'camera' || this.mode === 'video') {
       frame = this.vision.detect(this.video, nowMs, {
         maxPeople: this.settings.maxPeople,
         mirror: this.settings.mirror,
@@ -1283,7 +1417,7 @@ class SixSevenApp {
       ctx: this.ctx,
       width,
       height,
-      video: this.mode === 'camera' ? this.video : null,
+      video: this.mode === 'camera' || this.mode === 'video' ? this.video : null,
       frame,
       wave,
       clock,
@@ -1317,7 +1451,7 @@ class SixSevenApp {
 
   dispose(): void {
     cancelAnimationFrame(this.rafId);
-    this.stopCameraStream();
+    this.releaseVideoSource();
     this.vision.dispose();
   }
 }

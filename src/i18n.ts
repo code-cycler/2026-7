@@ -40,6 +40,16 @@ export interface Translations {
   perfAuto: string;
   perfHigh: string;
   perfEco: string;
+  btnImportVideo: string;
+  btnImportShort: string;
+  videoModeStatus: string;
+  videoPlay: string;
+  videoPause: string;
+  videoMute: string;
+  videoUnmute: string;
+  videoLoadedToast: string;
+  videoLoadFailToast: string;
+  videoUnsupportedHint: string;
   dockSimCountdown: string;
   dockSimJump: string;
   dockSimReset: string;
@@ -164,6 +174,16 @@ const ZH: Translations = {
   perfAuto: '自动',
   perfHigh: '画质',
   perfEco: '流畅',
+  btnImportVideo: '导入视频识别',
+  btnImportShort: '导入视频',
+  videoModeStatus: '视频模式 · 本地识别中',
+  videoPlay: '播放',
+  videoPause: '暂停',
+  videoMute: '原声:关',
+  videoUnmute: '原声:开',
+  videoLoadedToast: '已导入本地视频，正在识别肢体与左右手！',
+  videoLoadFailToast: '无法播放该视频格式，请尝试 MP4 或 WebM',
+  videoUnsupportedHint: '纯本地处理视频，不会上传服务器',
   dockSimCountdown: '模拟跨年',
   dockSimJump: '直达 2027',
   dockSimReset: '恢复实时',
@@ -306,6 +326,16 @@ const EN: Translations = {
   perfAuto: 'Auto',
   perfHigh: 'Quality',
   perfEco: 'Smooth',
+  btnImportVideo: 'Import Video',
+  btnImportShort: 'Video',
+  videoModeStatus: 'Video Mode · Local Tracking',
+  videoPlay: 'Play',
+  videoPause: 'Pause',
+  videoMute: 'Audio: OFF',
+  videoUnmute: 'Audio: ON',
+  videoLoadedToast: 'Video loaded — tracking hands locally!',
+  videoLoadFailToast: 'Unable to play this video. Try MP4 or WebM.',
+  videoUnsupportedHint: 'Video stays local on your device — never uploaded',
   dockSimCountdown: 'Sim NYE',
   dockSimJump: 'Jump 2027',
   dockSimReset: 'Live Time',

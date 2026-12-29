@@ -531,6 +531,29 @@ body,
   opacity: 1;
 }
 
+/* 视频模式轻量控制条 */
+.video-pad {
+  position: absolute;
+  left: 50%;
+  bottom: calc(var(--safe-bottom) + 74px);
+  transform: translateX(-50%);
+  z-index: 25;
+  display: none;
+  align-items: center;
+  gap: 8px;
+  transition: opacity 0.25s ease, transform 0.25s ease;
+}
+
+.video-pad.visible {
+  display: flex;
+}
+
+.stage.ui-hidden .video-pad {
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(-50%, 16px);
+}
+
 /* 演示模式轻提示条（无摄像头时方便手指点按挥舞） */
 .demo-pad {
   position: absolute;

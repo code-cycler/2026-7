@@ -150,7 +150,10 @@ export class SceneRenderer {
     particles.renderSparks(ctx);
     particles.renderSnow(ctx, font, !lowFx);
 
-    // 6. 艺术字「202」（在画面侧边；跨年时联动 6→7 翻牌成 2026→2027）
+    // 6. 艺术字「202」（在画面侧边；跨年横幅闪现时柔和淡出避免短暂重叠）
+    const yearAnchorAlpha = bannerAlpha > 0.05 ? Math.max(0.12, 1 - bannerAlpha * 0.92) : 1;
+    ctx.save();
+    ctx.globalAlpha = yearAnchorAlpha;
     this.drawYearAnchor(
       ctx,
       width,
@@ -165,6 +168,7 @@ export class SceneRenderer {
       t,
       lowFx,
     );
+    ctx.restore();
 
     // 7. 手部超大号「6」/「7」弹性艺术字贴纸
     this.drawHandStickers(ctx, width, height, frame, settings, palette, font, nowMs, dt, wave.intensity, lowFx);
@@ -716,46 +720,54 @@ export class SceneRenderer {
     lowFx: boolean,
   ): void {
     const isPortrait = height > width;
-    const topY = isPortrait ? Math.max(24, height * 0.032) : 22;
-    const timeSize = Math.max(22, Math.min(44, width * (isPortrait ? 0.068 : 0.032)));
+    const topY = isPortrait ? Math.max(18, height * 0.026) : 18;
+    const timeSize = Math.max(22, Math.min(42, width * (isPortrait ? 0.064 : 0.03)));
+    const dateSize = Math.max(11, Math.round(timeSize * 0.34));
 
     ctx.save();
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
 
-    // 时间胶囊背景（轻盈半透明）
-    const capsuleW = Math.max(220, timeSize * 6.4);
-    const capsuleH = timeSize + 32;
-    ctx.fillStyle = 'rgba(6, 7, 14, 0.52)';
-    ctx.strokeStyle = this.hexToRgba(palette.accent, 0.36);
+    // 底部状态副行（非隐藏 UI 时展示倒计时，倒计时/狂欢态始终展示）
+    let subText = '';
+    if (clock.phase === 'celebration') {
+      subText = clock.isSimulated ? t.canvasClockSimCelebration : t.canvasClockRealCelebration;
+    } else if (clock.phase === 'countdown') {
+      subText = clock.isSimulated ? t.canvasClockSimCountdown : t.canvasClockRealCountdown;
+    } else if (clock.msUntil2027 > 0 && !hideUi) {
+      subText = `${t.canvasClockUntilPrefix} ${formatDurationCompact(clock.msUntil2027, t.dayUnit)}`;
+    }
+
+    const capsuleW = Math.max(236, timeSize * 6.8);
+    const capsuleH = dateSize + timeSize + (subText ? 36 : 22);
+    ctx.fillStyle = 'rgba(6, 7, 14, 0.56)';
+    ctx.strokeStyle = this.hexToRgba(palette.accent, 0.38);
     ctx.lineWidth = 1.5;
-    this.roundRect(ctx, width / 2 - capsuleW / 2, topY, capsuleW, capsuleH, capsuleH / 2);
+    this.roundRect(ctx, width / 2 - capsuleW / 2, topY, capsuleW, capsuleH, Math.min(26, capsuleH / 2));
     ctx.fill();
     ctx.stroke();
 
-    // 实时时间 HH:MM:SS
+    // 第一行：完整日期 + 星期（始终显示）
+    ctx.font = `700 ${dateSize}px "Orbitron", "PingFang SC", system-ui, sans-serif`;
+    ctx.fillStyle = this.hexToRgba('#ffffff', 0.84);
+    ctx.fillText(`${clock.dateText} · ${clock.weekdayText}`, width / 2, topY + 8);
+
+    // 第二行：实时时间 HH:MM:SS
     ctx.font = `900 ${Math.round(timeSize)}px "Orbitron", ${font.family}`;
     if (!lowFx) {
       ctx.shadowColor = palette.accent;
       ctx.shadowBlur = 12;
     }
     ctx.fillStyle = '#ffffff';
-    ctx.fillText(clock.timeText, width / 2, topY + 10);
+    ctx.fillText(clock.timeText, width / 2, topY + dateSize + 13);
 
-    // 下行状态：日期 + 距离跨年倒数 / 模拟标签
-    let subText = `${clock.dateText} · ${clock.weekdayText}`;
-    if (clock.phase === 'celebration') {
-      subText = clock.isSimulated ? t.canvasClockSimCelebration : t.canvasClockRealCelebration;
-    } else if (clock.phase === 'countdown') {
-      subText = clock.isSimulated ? t.canvasClockSimCountdown : t.canvasClockRealCountdown;
-    } else if (clock.msUntil2027 > 0 && !hideUi) {
-      subText = `${clock.dateText} · ${t.canvasClockUntilPrefix} ${formatDurationCompact(clock.msUntil2027, t.dayUnit)}`;
+    // 第三行：倒计时 / 跨年提示
+    if (subText) {
+      ctx.shadowBlur = 0;
+      ctx.font = '700 11px "Orbitron", "PingFang SC", system-ui, sans-serif';
+      ctx.fillStyle = clock.phase === 'celebration' ? palette.primary : this.hexToRgba(palette.accent, 0.9);
+      ctx.fillText(subText, width / 2, topY + dateSize + timeSize + 17);
     }
-
-    ctx.shadowBlur = 0;
-    ctx.font = '700 11px "Orbitron", "PingFang SC", system-ui, sans-serif';
-    ctx.fillStyle = clock.phase === 'celebration' ? palette.primary : this.hexToRgba('#ffffff', 0.78);
-    ctx.fillText(subText, width / 2, topY + timeSize + 13);
     ctx.restore();
   }
 
