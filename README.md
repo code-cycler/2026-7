@@ -1,5 +1,7 @@
 # 67 · 2026→2027 跨端跨年互动网页应用
 
+> **在线直玩（HTTPS，手机/平板/电脑点开即用）**：[https://code-cycler.github.io/](https://code-cycler.github.io/)
+
 打开浏览器即可一键启动的跨年互动应用。它通过设备前置摄像头在本地实时捕捉肢体与左右手，举手贴出超大号艺术字 `6` 和 `7`，配合画面侧边的 `202` 与顶部实时时间，陪你从 `2026` 挥进 `2027`。
 
 ## 核心玩法
@@ -35,7 +37,7 @@
 | **多人远景、遮挡与大幅交叉挥手** | 三人及以上同框且人物过远、侧身或手部完全遮挡时，仍可能漏检部分手掌；另外为保证多人互不串联，水平护栏会阻断贴纸跨人越界，紧挨着把双手大幅伸进邻人区域时会被护栏截停。 | 多人拍摄尽量横屏并排、保持半身入镜、留出少量肩距。 |
 | **离线高清导出耗时与浏览器编码差异** | 两阶段导出会先逐帧 `seek` 离线分析整段视频，30 秒以上的长视频在分析阶段耗时较长；部分 Safari 或移动端浏览器对 `MediaRecorder` 的 MP4/H.264 硬件编码或 `video.captureStream()` 音轨提取支持有限，可能自动降级为 WebM 或无原声音轨。 | 推荐在桌面端 Chrome / Edge 上导出长视频；短视频（5–15 秒）体验最佳。 |
 | **首次加载依赖外网模型资源** | 画面识别与渲染全部在本地完成，但首次打开需从 `cdn.jsdelivr.net` 与 `storage.googleapis.com` 拉取 MediaPipe WASM 与公开模型文件，弱网或受限网络下初始化会变慢甚至失败。 | 首次加载成功后浏览器与 PWA 会缓存静态资源，建议先在稳定网络下打开一次。 |
-| **协议非 OSI 标准开源** | `MITNC-1.0` 含特定实体排除条款，属于源码可用协议，GitHub 会将其识别为 `Other`。 | 商业集成前请完整阅读 [LICENSE](./LICENSE) 第 2 条。 |
+| **协议非 OSI 标准开源** | `MITNC-1.1` 含特定实体排除条款，属于源码可用协议，GitHub 会将其识别为 `Other`。 | 商业集成前请完整阅读 [LICENSE](./LICENSE) 第 2 条。 |
 
 ## 免安装一键启动（桌面 & 手机）
 
@@ -100,10 +102,11 @@ npm run preview
 - 仅在本地 `localStorage` 中保存你的配色/字体偏好与节奏最高分。
 - 视觉推理引擎首次启动会从 `cdn.jsdelivr.net` 与 `storage.googleapis.com` 拉取 MediaPipe WASM 与公开模型文件。
 
-## 协议说明（MITNC-1.0）
+## 协议说明（MITNC-1.1）
 
-本项目采用 [MIT + No Claude License (MITNC-1.0)](./LICENSE)（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`），原文来源 `the-shop/mitnc` `v1.0`。
+本项目采用 [MIT + No Capture License (MITNC-1.1)](./LICENSE)（`SPDX-License-Identifier: LicenseRef-MITNC-1.1`），原文来源 `the-shop/mitnc` `v1.1`（SHA-256：`0949c23956044756098dd944286457dcaceb2d894a81a5b9e5705468c3a9b35b`）。
 
-- 除协议第 2 条定义的被排除方外，所有人均可自由使用、修改、分发与商用。
+- 除协议第 2 条定义的被排除方（`Excluded Party`）外，所有人均可自由使用、修改、分发与商用。
+- 相比旧版 `MITNC-1.0`，新版 `v1.1` 将单一公司点名改为通用的受控集团（`Controlled-Group`）反不对称限制规则，明确独立开发者豁免（`§ 2(d)`）与 30 天可验证退出恢复机制（`§ 2(e)`）。
 - 请注意：由于该协议排除了特定实体，它属于**源码可用协议（Source-Available）**，**不是** OSI（开源促进会）认证的标准开源协议，GitHub 仓库页面通常将其显示为 `Other`。
 - `LICENSE` 顶部版权行当前为 `Copyright (c) 2026 stoics`（读取自本地 Git 配置）。

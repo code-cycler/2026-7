@@ -4,7 +4,7 @@
   "private": false,
   "description": "67 — 跨端前置摄像头肢体捕捉与跨年 2026→2027 互动潮流网页应用",
   "type": "module",
-  "license": "LicenseRef-MITNC-1.0",
+  "license": "LicenseRef-MITNC-1.1",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
