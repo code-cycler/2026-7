@@ -48,8 +48,8 @@ interface TrailNode {
   label: HandLabel;
 }
 
-const MAX_SNOW = 280;
-const MAX_SPARKS = 360;
+const MAX_SNOW = 140;
+const MAX_SPARKS = 320;
 const TRAIL_MAX_AGE_MS = 380;
 
 export class ParticleSystem {
@@ -106,8 +106,8 @@ export class ParticleSystem {
             ? palette.secondary
             : palette.accent;
 
-      const baseSize = Math.min(width, height) * (0.036 + intensity * 0.028);
-      const size = Math.max(16, baseSize * depth * (0.8 + Math.random() * 0.65));
+      const baseSize = Math.min(width, height) * (0.024 + intensity * 0.018);
+      const size = Math.max(14, baseSize * depth * (0.72 + Math.random() * 0.56));
 
       this.snow.push({
         x,

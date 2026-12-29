@@ -139,9 +139,10 @@ export class SceneRenderer {
     // 4. 手部霓虹拖尾
     particles.renderTrails(ctx, palette, nowMs);
 
-    // 5. 震波光环与烟花火花
+    // 5. 震波光环、烟花火花与 67 雪花粒子（置于贴纸后方，保证 202 与双手 6/7 始终清晰突出）
     particles.renderShockwaves(ctx);
     particles.renderSparks(ctx);
+    particles.renderSnow(ctx, font, palette);
 
     // 6. 艺术字「202」（在画面侧边；跨年时联动 6→7 翻牌成 2026→2027）
     this.drawYearAnchor(
@@ -159,9 +160,6 @@ export class SceneRenderer {
 
     // 7. 手部超大号「6」/「7」弹性艺术字贴纸
     this.drawHandStickers(ctx, width, height, frame, settings, palette, font, nowMs, dt, wave.intensity);
-
-    // 8. 67 雪花暴风雪粒子（前层压在贴纸之上或交错更具空间感）
-    particles.renderSnow(ctx, font, palette);
 
     // 9. 顶部当前时间 + 距跨年倒数（纯净拍摄模式下依然保留用户需求的核心时间与 202）
     this.drawTopClock(ctx, width, height, clock, palette, font, settings.hideUi);
@@ -741,18 +739,25 @@ export class SceneRenderer {
     alpha: number,
     timeSec: number,
   ): void {
-    const size = Math.min(width * 0.14, height * 0.16, 128);
     ctx.save();
     ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
     ctx.translate(width / 2, height * 0.5);
-    const scale = 1 + (1 - alpha) * 0.18;
+    const scale = 1 + (1 - alpha) * 0.14;
     ctx.scale(scale, scale);
 
-    ctx.font = `${font.weight} ${Math.round(size)}px ${font.family}`;
+    const txt = '2026 → 2027';
+    // 自适应测量文本宽度，避免「像素街机」等宽体艺术字溢出屏幕两侧
+    let fittedSize = Math.min(width * 0.13, height * 0.15, 118);
+    ctx.font = `${font.weight} ${Math.round(fittedSize)}px ${font.family}`;
+    const maxAllowedW = width * 0.82;
+    const measuredW = ctx.measureText(txt).width;
+    if (measuredW > maxAllowedW && measuredW > 0) {
+      fittedSize = Math.max(22, fittedSize * (maxAllowedW / measuredW));
+      ctx.font = `${font.weight} ${Math.round(fittedSize)}px ${font.family}`;
+    }
+    const size = fittedSize;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-
-    const txt = '2026 → 2027';
     ctx.shadowColor = palette.primary;
     ctx.shadowBlur = 36;
     ctx.lineWidth = 10;

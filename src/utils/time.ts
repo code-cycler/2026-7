@@ -40,7 +40,7 @@ export function formatDurationCompact(ms: number): string {
   const hours = Math.floor((safe % 86400) / 3600);
   const minutes = Math.floor((safe % 3600) / 60);
   const seconds = safe % 60;
-  if (days > 0) return `${days}D ${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}`;
+  if (days > 0) return `${days}天 ${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}`;
   return `${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}`;
 }
 
