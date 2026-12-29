@@ -4,7 +4,8 @@ import { test } from 'node:test';
 import { DICTIONARIES, getTranslations } from '../src/i18n.ts';
 import { computeVideoRect } from '../src/render/renderer.ts';
 import { computeClockSnapshot, formatDurationCompact } from '../src/utils/time.ts';
-import { computeExportCanvasSize, interpolateTrackingFrames } from '../src/utils/recorder.ts';
+import { SoundEngine } from '../src/utils/audio.ts';
+import { CanvasRecorder, computeExportCanvasSize, interpolateTrackingFrames } from '../src/utils/recorder.ts';
 import {
   detectDeviceProfile,
   getDevicePreset,
@@ -1698,4 +1699,16 @@ test('buildYoloxPersonCorridors isolates trio bodies and falls back to Head box 
   assert.equal(solo.corridors.length, 1);
   assert.equal(solo.corridors[0].personIndex, 0);
   assert.ok(solo.corridors[0].shoulderWidth >= 0.4);
+});
+
+test('SoundEngine.createRecordingAudioMix and CanvasRecorder degrade safely without browser audio APIs', () => {
+  const sfx = new SoundEngine();
+  sfx.setEnabled(false);
+  assert.equal(sfx.isEnabled(), false);
+  const mix = sfx.createRecordingAudioMix([]);
+  assert.deepEqual(mix.tracks, []);
+  assert.doesNotThrow(() => mix.cleanup());
+
+  const rec = new CanvasRecorder();
+  assert.equal(rec.isRecording(), false);
 });

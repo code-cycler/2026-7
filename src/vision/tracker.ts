@@ -114,6 +114,7 @@ interface PrevHandRecord {
   sourceOffsetY: number;
   wristFilter: OneEuroFilter2D;
   anchorFilter: OneEuroFilter2D;
+  yoloxEuroFilter: OneEuroFilter2D;
   angleFilter: OneEuroFilter1D;
   kalman: HandKalman2D;
   sideVoter: SideVoter;
@@ -226,6 +227,7 @@ export class VisionTracker {
   private patchTracker = new PatchTracker();
   private lastConsumedOnnxSeq = -1;
   private opticalFlowHits = 0;
+  private staticFlowGatedHits = 0;
   private byteTrackLowHits = 0;
   private lastYoloxBodyCount = 0;
   private lastYoloxDetectMs = 0;
@@ -267,6 +269,7 @@ export class VisionTracker {
       this.skinRejectedCount = 0;
       this.clutterRejectedCount = 0;
       this.opticalFlowHits = 0;
+      this.staticFlowGatedHits = 0;
       this.byteTrackLowHits = 0;
       this.lastYoloxBodyCount = 0;
       this.lastFraming = 'standing';
@@ -326,6 +329,7 @@ export class VisionTracker {
     skinRejectedCount: number;
     clutterRejectedCount: number;
     opticalFlowHits: number;
+    staticFlowGatedHits: number;
     byteTrackLowHits: number;
     yoloxBodyCount: number;
     faceCalibrated: boolean;
@@ -342,6 +346,7 @@ export class VisionTracker {
       skinRejectedCount: this.skinRejectedCount,
       clutterRejectedCount: this.clutterRejectedCount,
       opticalFlowHits: this.opticalFlowHits,
+      staticFlowGatedHits: this.staticFlowGatedHits,
       byteTrackLowHits: this.byteTrackLowHits,
       yoloxBodyCount: this.lastYoloxBodyCount,
       faceCalibrated: this.skinModel.isCalibrated(),
@@ -2751,12 +2756,13 @@ export class VisionTracker {
         existing.lastBox = { x1: box.x1, y1: box.y1, x2: box.x2, y2: box.y2 };
         existing.lastSource = 'onnx';
 
+        // 固化实测胜出的低速防抖方案：温和死区 + 卡尔曼 + 速度自适应 One-Euro
         const deadzoned = applyLowSpeedDeadzone(
           existing.anchor,
           rawAnchor,
           handSpeed,
-          0.0055,
-          0.013,
+          0.007,
+          0.015,
         );
         if (!existing.kalman.isInitialized()) {
           existing.kalman.reset(deadzoned.x, deadzoned.y, 0, 0);
@@ -2764,7 +2770,7 @@ export class VisionTracker {
           existing.kalman.predict(dtSec, true);
         }
         const kf = existing.kalman.update(deadzoned.x, deadzoned.y, isLowStage ? 1.1 : 0.62);
-        const anchor: Point2D = { x: kf.x, y: kf.y };
+        const anchor: Point2D = existing.yoloxEuroFilter.filter({ x: kf.x, y: kf.y }, nowMs);
         const angle = existing.angleFilter.filter(getEstAngle(anchor, corr, existing.slotSide), nowMs);
         const { vx, vy } = this.computeSmoothedVelocity(existing, anchor, kf.vx, kf.vy, dtSec, false);
 
@@ -2956,6 +2962,8 @@ export class VisionTracker {
         if (isNew) {
           prev.everLockedOutsideFace = false;
           prev.kalman.reset(rawAnchor.x, rawAnchor.y, 0, 0);
+          prev.yoloxEuroFilter.reset();
+          prev.yoloxEuroFilter.filter(rawAnchor, nowMs);
           prev.vx = 0;
           prev.vy = 0;
         } else {
@@ -3057,14 +3065,8 @@ export class VisionTracker {
         if (isMultiScene && !corr) continue;
 
         const dtStep = Math.min(0.05, Math.max(0.008, dtSec));
-        const pred = rec.kalman.isInitialized()
-          ? rec.kalman.predict(dtStep, true)
-          : { ...predictPointWithDamping(rec.anchor, rec.vx, rec.vy, dtStep, 9, true), vx: rec.vx * 0.9, vy: rec.vy * 0.9 };
-
-        let predAnchor: Point2D = {
-          x: Math.max(-0.06, Math.min(1.06, pred.x)),
-          y: Math.max(-0.05, Math.min(1.05, pred.y)),
-        };
+        const localMotion = this.motion.getRegionMotionEnergy(rec.anchor, 0.06, 0.09);
+        const isStaticHold = recSpeed < 0.25 && localMotion < 0.045;
 
         const ownerCx = corr?.cx ?? 0.5;
         const isLeftSlot = rec.slotSide === 'Left';
@@ -3084,69 +3086,106 @@ export class VisionTracker {
             : isLeftSlot
               ? Math.min(1.06, ownerCx + 0.04)
               : 1.06;
-        predAnchor.x = Math.max(minX, Math.min(maxX, predAnchor.x));
 
-        const coastInFace = isPointInFaceExclusionZone(predAnchor, undefined, frameFaceRegions);
-        if (coastInFace) {
-          rec.faceDwellMs += dtMs;
-          if (!rec.everLockedOutsideFace || rec.faceDwellMs > 140) {
-            this.faceRejectedCount += 1;
-            continue;
-          }
-        }
-
+        let predAnchor: Point2D;
         let usedFlow = false;
-        if (lumaGrid && !coastInFace) {
-          const searchRx = isMultiScene ? 0.07 : 0.11;
-          const searchRy = 0.18;
-          const flow = this.patchTracker.track(
-            k,
-            lumaGrid.curr,
-            lumaGrid.width,
-            lumaGrid.height,
-            predAnchor,
-            searchRx,
-            searchRy,
-            Math.max(0, minX),
-            Math.min(1, maxX),
-          );
-          if (flow && flow.corr >= 0.5 && !isPointInFaceExclusionZone(flow.point, undefined, frameFaceRegions)) {
-            const kfF = rec.kalman.update(flow.point.x, flow.point.y, 1.3);
-            predAnchor = {
-              x: Math.max(minX, Math.min(maxX, kfF.x)),
-              y: Math.max(-0.05, Math.min(1.05, kfF.y)),
-            };
-            rec.vx = kfF.vx;
-            rec.vy = kfF.vy;
-            rec.lastFlowHitMs = nowMs;
-            this.opticalFlowHits += 1;
-            usedFlow = true;
+        let coastInFace = false;
+
+        if (isStaticHold) {
+          // 静止光流门控：手几乎未动时跳过 predict 漂移与 80×96 光流反推卡尔曼，根治像素级微颤
+          predAnchor = {
+            x: Math.max(minX, Math.min(maxX, rec.anchor.x)),
+            y: Math.max(-0.05, Math.min(1.05, rec.anchor.y)),
+          };
+          rec.vx *= 0.7;
+          rec.vy *= 0.7;
+          this.staticFlowGatedHits += 1;
+          coastInFace = isPointInFaceExclusionZone(predAnchor, undefined, frameFaceRegions);
+          if (coastInFace) {
+            rec.faceDwellMs += dtMs;
+            if (!rec.everLockedOutsideFace || rec.faceDwellMs > 140) {
+              this.faceRejectedCount += 1;
+              continue;
+            }
+          }
+        } else {
+          const pred = rec.kalman.isInitialized()
+            ? rec.kalman.predict(dtStep, true)
+            : { ...predictPointWithDamping(rec.anchor, rec.vx, rec.vy, dtStep, 9, true), vx: rec.vx * 0.9, vy: rec.vy * 0.9 };
+
+          predAnchor = {
+            x: Math.max(-0.06, Math.min(1.06, pred.x)),
+            y: Math.max(-0.05, Math.min(1.05, pred.y)),
+          };
+          predAnchor.x = Math.max(minX, Math.min(maxX, predAnchor.x));
+
+          coastInFace = isPointInFaceExclusionZone(predAnchor, undefined, frameFaceRegions);
+          if (coastInFace) {
+            rec.faceDwellMs += dtMs;
+            if (!rec.everLockedOutsideFace || rec.faceDwellMs > 140) {
+              this.faceRejectedCount += 1;
+              continue;
+            }
+          }
+
+          if (lumaGrid && !coastInFace) {
+            const searchRx = isMultiScene ? 0.07 : 0.11;
+            const searchRy = 0.18;
+            const flow = this.patchTracker.track(
+              k,
+              lumaGrid.curr,
+              lumaGrid.width,
+              lumaGrid.height,
+              predAnchor,
+              searchRx,
+              searchRy,
+              Math.max(0, minX),
+              Math.min(1, maxX),
+            );
+            if (flow && flow.corr >= 0.5 && !isPointInFaceExclusionZone(flow.point, undefined, frameFaceRegions)) {
+              const kfF = rec.kalman.update(flow.point.x, flow.point.y, 1.3);
+              predAnchor = {
+                x: Math.max(minX, Math.min(maxX, kfF.x)),
+                y: Math.max(-0.05, Math.min(1.05, kfF.y)),
+              };
+              rec.vx = kfF.vx;
+              rec.vy = kfF.vy;
+              rec.lastFlowHitMs = nowMs;
+              this.opticalFlowHits += 1;
+              usedFlow = true;
+            }
+          }
+
+          // 高速模糊时若光流纹理失锁，回退前缘帧差质心（严禁落入脸区）
+          if (!usedFlow && recSpeed >= 0.65) {
+            const roiRx = isMultiScene ? 0.08 : 0.13;
+            const rawMc = this.motion.findMotionCentroid(
+              predAnchor,
+              roiRx,
+              0.26,
+              Math.max(0, minX),
+              Math.min(1, maxX),
+              Math.abs(rec.vx) <= 0.55,
+              rec.vy,
+            );
+            if (rawMc && rawMc.energy > 0.14 && !isPointInFaceExclusionZone(rawMc.point, undefined, frameFaceRegions)) {
+              const kfM = rec.kalman.update(rawMc.point.x, rawMc.point.y, 1.7);
+              predAnchor = {
+                x: Math.max(minX, Math.min(maxX, kfM.x)),
+                y: Math.max(-0.05, Math.min(1.05, kfM.y)),
+              };
+              rec.vx = kfM.vx;
+              rec.vy = kfM.vy;
+              rec.lastMotionHitMs = nowMs;
+            }
           }
         }
 
-        // 高速模糊时若光流纹理失锁，回退前缘帧差质心（严禁落入脸区）
-        if (!usedFlow && recSpeed >= 0.65) {
-          const roiRx = isMultiScene ? 0.08 : 0.13;
-          const rawMc = this.motion.findMotionCentroid(
-            predAnchor,
-            roiRx,
-            0.26,
-            Math.max(0, minX),
-            Math.min(1, maxX),
-            Math.abs(rec.vx) <= 0.55,
-            rec.vy,
-          );
-          if (rawMc && rawMc.energy > 0.14 && !isPointInFaceExclusionZone(rawMc.point, undefined, frameFaceRegions)) {
-            const kfM = rec.kalman.update(rawMc.point.x, rawMc.point.y, 1.7);
-            predAnchor = {
-              x: Math.max(minX, Math.min(maxX, kfM.x)),
-              y: Math.max(-0.05, Math.min(1.05, kfM.y)),
-            };
-            rec.vx = kfM.vx;
-            rec.vy = kfM.vy;
-            rec.lastMotionHitMs = nowMs;
-          }
-        }
+        predAnchor = rec.yoloxEuroFilter.filter(predAnchor, nowMs);
+        predAnchor = {
+          x: Math.max(minX, Math.min(maxX, predAnchor.x)),
+          y: Math.max(-0.05, Math.min(1.05, predAnchor.y)),
+        };
 
         const decay = Math.max(0.28, 1 - ageMs / maxCoastMs);
         rec.anchor = predAnchor;
@@ -3235,6 +3274,7 @@ export class VisionTracker {
         sourceOffsetY: 0,
         wristFilter: new OneEuroFilter2D(1.5, 1.8, 2.0, 2.8, 2.0),
         anchorFilter: new OneEuroFilter2D(1.4, 1.8, 1.8, 2.8, 2.0),
+        yoloxEuroFilter: new OneEuroFilter2D(0.75, 2.6, 1.0, 3.6, 1.6),
         angleFilter: new OneEuroFilter1D(1.0, 0.25, 1.0),
         kalman: new HandKalman2D(1.8, 8.5, 0.0012, 0.0009),
         sideVoter: new SideVoter(5),

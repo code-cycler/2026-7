@@ -9,7 +9,12 @@ import {
 import { ParticleSystem } from './render/particles.ts';
 import { SceneRenderer, computeVideoRect } from './render/renderer.ts';
 import { COLOR_THEMES, FILTER_PRESETS, FONT_PRESETS, getFontById, resolvePalette } from './themes.ts';
-import type { AppSettings, NewYearPhase, TrackingEngineMode, TrackingFrame } from './types.ts';
+import type {
+  AppSettings,
+  NewYearPhase,
+  TrackingEngineMode,
+  TrackingFrame,
+} from './types.ts';
 import { SoundEngine } from './utils/audio.ts';
 import {
   CanvasRecorder,
@@ -376,6 +381,9 @@ class SixSevenApp {
   private exportMediaAudioCtx: AudioContext | null = null;
   private exportMediaSource: MediaElementAudioSourceNode | null = null;
   private exportAudioDest: MediaStreamAudioDestinationNode | null = null;
+  private recordAudioCleanup: (() => void) | null = null;
+  private startingLiveRecord = false;
+  private dbgLastRecord: Record<string, unknown> | null = null;
   // 性能监控与 DOM 节流状态
   private detectedDevice = detectDeviceProfile({
     userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
@@ -858,33 +866,7 @@ class SixSevenApp {
 
     document.getElementById('btn-record')?.addEventListener('click', (ev) => {
       const btn = ev.currentTarget as HTMLButtonElement;
-      if (!CanvasRecorder.isSupported()) {
-        this.showToast(this.t.toastRecUnsupported);
-        return;
-      }
-      if (this.recorder.isRecording()) {
-        this.recorder.stop();
-        btn.classList.remove('recording');
-        btn.textContent = this.t.dockRecord;
-        this.showToast(this.t.toastRecSaved);
-      } else {
-        const autoSize = computeExportCanvasSize(this.canvas.width, this.canvas.height);
-        const started = this.recorder.start(
-          this.canvas,
-          () => {
-            btn.classList.remove('recording');
-            btn.textContent = this.t.dockRecord;
-          },
-          null,
-          '67-2027-hd',
-          { fps: 60, videoBitsPerSecond: autoSize.videoBitsPerSecond },
-        );
-        if (started) {
-          btn.classList.add('recording');
-          btn.textContent = this.t.dockStopRecord;
-          this.showToast(this.t.toastRecStarted);
-        }
-      }
+      void this.handleToggleLiveRecord(btn);
     });
 
     document.getElementById('btn-sound')?.addEventListener('click', () => {
@@ -2326,6 +2308,7 @@ class SixSevenApp {
       onnxProvider: diag.onnxProvider,
       onnxAvgInferMs: diag.onnxAvgInferMs,
       opticalFlowHits: diag.opticalFlowHits,
+      staticFlowGatedHits: diag.staticFlowGatedHits,
       byteTrackLowHits: diag.byteTrackLowHits,
       yoloxBodyCount: diag.yoloxBodyCount,
       lowSpeedJitterMilli:
@@ -2346,7 +2329,116 @@ class SixSevenApp {
       videoWidth: this.video.videoWidth,
       videoHeight: this.video.videoHeight,
       lastExport: this.dbgLastExport,
+      lastRecord: this.dbgLastRecord,
     };
+  }
+
+  private async prepareLiveRecordingAudio(): Promise<{
+    tracks: MediaStreamTrack[];
+    cleanup: () => void;
+  }> {
+    this.sound.unlock();
+    const extraStreams: MediaStream[] = [];
+    let micStream: MediaStream | null = null;
+
+    if (
+      this.mode === 'camera' &&
+      typeof navigator !== 'undefined' &&
+      navigator.mediaDevices &&
+      typeof navigator.mediaDevices.getUserMedia === 'function'
+    ) {
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({
+          video: false,
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        extraStreams.push(micStream);
+      } catch {
+        // 用户拒绝麦克风或无麦克风设备时静默回退，仍保留 Web Audio 合成音效轨
+        micStream = null;
+      }
+    } else if (this.mode === 'video') {
+      if (this.video.muted) {
+        this.video.muted = false;
+        const muteBtn = document.getElementById('btn-video-mute');
+        if (muteBtn) muteBtn.textContent = this.t.videoUnmute;
+      }
+      const vTracks = this.getOrCreateVideoAudioTracks();
+      if (vTracks.length > 0 && typeof MediaStream !== 'undefined') {
+        extraStreams.push(new MediaStream(vTracks));
+      }
+    }
+
+    const mix = this.sound.createRecordingAudioMix(extraStreams);
+    const cleanup = () => {
+      mix.cleanup();
+      if (micStream) {
+        for (const t of micStream.getTracks()) {
+          t.stop();
+        }
+        micStream = null;
+      }
+    };
+    return { tracks: mix.tracks, cleanup };
+  }
+
+  private async handleToggleLiveRecord(btn: HTMLButtonElement): Promise<void> {
+    if (!CanvasRecorder.isSupported()) {
+      this.showToast(this.t.toastRecUnsupported);
+      return;
+    }
+    if (this.recorder.isRecording()) {
+      this.recorder.stop();
+      btn.classList.remove('recording');
+      btn.textContent = this.t.dockRecord;
+      this.showToast(this.t.toastRecSaved);
+      return;
+    }
+    if (this.startingLiveRecord) return;
+    this.startingLiveRecord = true;
+    try {
+      const audioMix = await this.prepareLiveRecordingAudio();
+      const autoSize = computeExportCanvasSize(this.canvas.width, this.canvas.height);
+      const started = this.recorder.start(
+        this.canvas,
+        (_url, _ext, info) => {
+          this.recordAudioCleanup?.();
+          this.recordAudioCleanup = null;
+          this.dbgLastRecord = {
+            hasAudio: info.hasAudio,
+            audioTrackCount: info.audioTrackCount,
+            mimeType: info.mimeType,
+            ext: info.ext,
+            sizeBytes: info.sizeBytes,
+          };
+          btn.classList.remove('recording');
+          btn.textContent = this.t.dockRecord;
+          this.stage.dataset.debugReport = JSON.stringify(this.buildDebugReport());
+        },
+        null,
+        '67-2027-hd',
+        {
+          fps: 60,
+          videoBitsPerSecond: autoSize.videoBitsPerSecond,
+          audioBitsPerSecond: 192_000,
+          extraAudioTracks: audioMix.tracks,
+        },
+      );
+      if (started) {
+        this.recordAudioCleanup = audioMix.cleanup;
+        btn.classList.add('recording');
+        btn.textContent = this.t.dockStopRecord;
+        this.showToast(this.t.toastRecStarted);
+      } else {
+        audioMix.cleanup();
+      }
+    } finally {
+      this.startingLiveRecord = false;
+    }
   }
 
   private installDebugHook(): void {
@@ -2389,6 +2481,8 @@ class SixSevenApp {
 
   dispose(): void {
     cancelAnimationFrame(this.rafId);
+    this.recordAudioCleanup?.();
+    this.recordAudioCleanup = null;
     this.releaseVideoSource();
     this.vision.dispose();
   }

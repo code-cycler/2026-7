@@ -164,6 +164,8 @@ export interface RecordingResultInfo {
   height: number;
   videoBitsPerSecond: number;
   fps: number;
+  hasAudio: boolean;
+  audioTrackCount: number;
 }
 
 export class CanvasRecorder {
@@ -269,6 +271,10 @@ export class CanvasRecorder {
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 10_000);
 
+      const audioTrackCount = this.captureStreamRef
+        ? this.captureStreamRef.getAudioTracks().length
+        : stream.getAudioTracks().length;
+
       // 释放采集流 video track，避免多次导出泄漏内存
       if (this.captureStreamRef) {
         for (const t of this.captureStreamRef.getVideoTracks()) {
@@ -286,6 +292,8 @@ export class CanvasRecorder {
         height: canvas.height,
         videoBitsPerSecond,
         fps,
+        hasAudio: audioTrackCount > 0,
+        audioTrackCount,
       };
       this.recorder = null;
       this.chunks = [];

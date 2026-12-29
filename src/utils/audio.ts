@@ -3,6 +3,7 @@
  */
 export class SoundEngine {
   private ctx: AudioContext | null = null;
+  private masterGain: GainNode | null = null;
   private enabled = false;
   private lastWaveSoundMs = 0;
   private lastBeatMs = 0;
@@ -26,11 +27,117 @@ export class SoundEngine {
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtor) return null;
       this.ctx = new AudioCtor();
+      this.masterGain = this.ctx.createGain();
+      this.masterGain.gain.value = 1;
+      this.masterGain.connect(this.ctx.destination);
+    } else if (!this.masterGain) {
+      this.masterGain = this.ctx.createGain();
+      this.masterGain.gain.value = 1;
+      this.masterGain.connect(this.ctx.destination);
     }
     if (this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
     }
     return this.ctx;
+  }
+
+  private getOutputNode(ctx: AudioContext): AudioNode {
+    return this.masterGain ?? ctx.destination;
+  }
+
+  /**
+   * 创建录屏专用混音管线：
+   * - 将本引擎所有合成音效（masterGain）分路混入 recordDest；
+   * - 可选传入外部音轨流（摄像头麦克风 / 视频原声），仅接入 recordDest 不回放到扬声器（防啸叫）；
+   * - 附加零电平静音时钟节点，确保无声音期间 MediaRecorder 也能连续输出稳定音轨帧。
+   */
+  createRecordingAudioMix(extraStreams: MediaStream[] = []): {
+    tracks: MediaStreamTrack[];
+    cleanup: () => void;
+  } {
+    const ctx = this.ensureContext();
+    if (!ctx || typeof ctx.createMediaStreamDestination !== 'function') {
+      return { tracks: [], cleanup: () => {} };
+    }
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+
+    const recordDest = ctx.createMediaStreamDestination();
+    const outNode = this.masterGain;
+    if (outNode) {
+      try {
+        outNode.connect(recordDest);
+      } catch {
+        // 忽略个别浏览器重复连接异常
+      }
+    }
+
+    // 静音时钟保持音轨连续，避免全程静音时某些浏览器 MediaRecorder 停帧或丢音轨
+    let keepaliveOsc: OscillatorNode | null = null;
+    let keepaliveGain: GainNode | null = null;
+    try {
+      keepaliveOsc = ctx.createOscillator();
+      keepaliveGain = ctx.createGain();
+      keepaliveGain.gain.value = 0;
+      keepaliveOsc.connect(keepaliveGain);
+      keepaliveGain.connect(recordDest);
+      keepaliveOsc.start();
+    } catch {
+      keepaliveOsc = null;
+      keepaliveGain = null;
+    }
+
+    const tempSources: MediaStreamAudioSourceNode[] = [];
+    for (const stream of extraStreams) {
+      if (!stream || stream.getAudioTracks().some((t) => t.readyState === 'live') === false) {
+        continue;
+      }
+      try {
+        const src = ctx.createMediaStreamSource(stream);
+        src.connect(recordDest);
+        tempSources.push(src);
+      } catch {
+        // 忽略不支持的外部流
+      }
+    }
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      for (const src of tempSources) {
+        try {
+          src.disconnect();
+        } catch {
+          // 忽略释放异常
+        }
+      }
+      if (keepaliveOsc) {
+        try {
+          keepaliveOsc.stop();
+          keepaliveOsc.disconnect();
+        } catch {
+          // 忽略释放异常
+        }
+      }
+      if (keepaliveGain) {
+        try {
+          keepaliveGain.disconnect();
+        } catch {
+          // 忽略释放异常
+        }
+      }
+      if (outNode) {
+        try {
+          outNode.disconnect(recordDest);
+        } catch {
+          // 忽略释放异常
+        }
+      }
+    };
+
+    return { tracks: recordDest.stream.getAudioTracks(), cleanup };
   }
 
   /** 解锁音频上下文（在首次用户点击时调用） */
@@ -60,7 +167,7 @@ export class SoundEngine {
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
 
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(this.getOutputNode(ctx));
     osc.start(now);
     osc.stop(now + 0.2);
   }
@@ -84,7 +191,7 @@ export class SoundEngine {
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
 
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(this.getOutputNode(ctx));
     osc.start(now);
     osc.stop(now + 0.18);
   }
@@ -114,7 +221,7 @@ export class SoundEngine {
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
 
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(this.getOutputNode(ctx));
     osc.start(now);
     osc.stop(now + 0.15);
   }
@@ -141,7 +248,7 @@ export class SoundEngine {
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
 
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(this.getOutputNode(ctx));
     osc.start(now);
     osc.stop(now + 0.14);
   }
@@ -163,7 +270,7 @@ export class SoundEngine {
     subGain.gain.setValueAtTime(0.24, now);
     subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.52);
     sub.connect(subGain);
-    subGain.connect(ctx.destination);
+    subGain.connect(this.getOutputNode(ctx));
     sub.start(now);
     sub.stop(now + 0.55);
 
@@ -188,7 +295,7 @@ export class SoundEngine {
 
     noise.connect(filter);
     filter.connect(nGain);
-    nGain.connect(ctx.destination);
+    nGain.connect(this.getOutputNode(ctx));
     noise.start(now);
 
     // 明亮和弦 Arpeggio
@@ -202,7 +309,7 @@ export class SoundEngine {
       g.gain.setValueAtTime(0.08, t);
       g.gain.exponentialRampToValueAtTime(0.001, t + 0.5);
       o.connect(g);
-      g.connect(ctx.destination);
+      g.connect(this.getOutputNode(ctx));
       o.start(t);
       o.stop(t + 0.52);
     });
