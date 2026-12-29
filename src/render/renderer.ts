@@ -1,0 +1,889 @@
+import type {
+  AppSettings,
+  ColorTheme,
+  FontPreset,
+  HandState,
+  PersonPose,
+  TrackingFrame,
+  WaveMetrics,
+} from '../types.ts';
+import { formatDurationCompact, type ClockSnapshot } from '../utils/time.ts';
+import { computeRhythmGrade } from '../utils/waveDetector.ts';
+import { ParticleSystem } from './particles.ts';
+
+interface SmoothedSticker {
+  x: number;
+  y: number;
+  angle: number;
+  scale: number;
+  alpha: number;
+  lastSeenMs: number;
+  label: '6' | '7';
+  anatomicalSide: 'Left' | 'Right';
+  personIndex: number;
+}
+
+// 简化的人体上半身与手臂荧光骨架连线（突出肢体与双手）
+const POSE_CONNECTIONS: Array<[number, number]> = [
+  [11, 12], // 双肩
+  [11, 13], [13, 15], // 左臂
+  [12, 14], [14, 16], // 右臂
+  [11, 23], [12, 24], [23, 24], // 躯干
+];
+
+// 手掌 21 点荧光连线
+const HAND_CONNECTIONS: Array<[number, number]> = [
+  [0, 1], [1, 2], [2, 3], [3, 4],
+  [0, 5], [5, 6], [6, 7], [7, 8],
+  [5, 9], [9, 10], [10, 11], [11, 12],
+  [9, 13], [13, 14], [14, 15], [15, 16],
+  [13, 17], [17, 18], [18, 19], [19, 20],
+  [0, 17],
+];
+
+export interface RenderInput {
+  ctx: CanvasRenderingContext2D;
+  width: number;
+  height: number;
+  video: HTMLVideoElement | null;
+  frame: TrackingFrame;
+  wave: WaveMetrics;
+  clock: ClockSnapshot;
+  settings: AppSettings;
+  palette: ColorTheme;
+  font: FontPreset;
+  particles: ParticleSystem;
+  nowMs: number;
+  dt: number;
+  flashAlpha: number;
+  shakeAmount: number;
+  beatPulse: number;
+  bannerAlpha: number;
+}
+
+export class SceneRenderer {
+  private stickers = new Map<string, SmoothedSticker>();
+  private grainCanvas: HTMLCanvasElement | null = null;
+  private yearFlipProgress = 0;
+
+  private ensureGrainCanvas(): HTMLCanvasElement {
+    if (this.grainCanvas) return this.grainCanvas;
+    const c = document.createElement('canvas');
+    c.width = 128;
+    c.height = 128;
+    const g = c.getContext('2d');
+    if (g) {
+      const img = g.createImageData(128, 128);
+      for (let i = 0; i < img.data.length; i += 4) {
+        const v = Math.random() > 0.5 ? 255 : 0;
+        img.data[i] = v;
+        img.data[i + 1] = v;
+        img.data[i + 2] = v;
+        img.data[i + 3] = Math.floor(Math.random() * 26);
+      }
+      g.putImageData(img, 0, 0);
+    }
+    this.grainCanvas = c;
+    return c;
+  }
+
+  render(input: RenderInput): void {
+    const {
+      ctx,
+      width,
+      height,
+      video,
+      frame,
+      wave,
+      clock,
+      settings,
+      palette,
+      font,
+      particles,
+      nowMs,
+      dt,
+      flashAlpha,
+      shakeAmount,
+      beatPulse,
+      bannerAlpha,
+    } = input;
+
+    const timeSec = nowMs / 1000;
+    const isCelebration = clock.phase === 'celebration';
+    const isCountdown = clock.phase === 'countdown';
+
+    // 平滑 2026→2027 翻牌进度
+    const targetFlip = isCelebration ? 1 : 0;
+    this.yearFlipProgress += (targetFlip - this.yearFlipProgress) * Math.min(1, dt * 4.5);
+
+    ctx.save();
+
+    // 轻微震屏（仅爆发瞬间）
+    if (shakeAmount > 0.01) {
+      const sx = (Math.random() - 0.5) * shakeAmount * 20;
+      const sy = (Math.random() - 0.5) * shakeAmount * 16;
+      ctx.translate(sx, sy);
+    }
+
+    // 1. 视频底图 / 演示氛围背景 + 暗场滤镜
+    this.drawBackdrop(ctx, width, height, video, frame.source === 'demo', settings, palette, timeSec, wave.intensity);
+
+    // 2. 暗角与狂欢霓虹光边
+    this.drawVignetteAndEdges(ctx, width, height, palette, wave.intensity, isCelebration, beatPulse);
+
+    // 3. 荧光骨架与手掌连线
+    if (settings.showSkeleton) {
+      this.drawSkeletons(ctx, width, height, frame.persons, frame.hands, palette, wave.intensity);
+    }
+
+    // 4. 手部霓虹拖尾
+    particles.renderTrails(ctx, palette, nowMs);
+
+    // 5. 震波光环与烟花火花
+    particles.renderShockwaves(ctx);
+    particles.renderSparks(ctx);
+
+    // 6. 艺术字「202」（在画面侧边；跨年时联动 6→7 翻牌成 2026→2027）
+    this.drawYearAnchor(
+      ctx,
+      width,
+      height,
+      settings,
+      palette,
+      font,
+      clock,
+      wave,
+      timeSec,
+      beatPulse,
+    );
+
+    // 7. 手部超大号「6」/「7」弹性艺术字贴纸
+    this.drawHandStickers(ctx, width, height, frame, settings, palette, font, nowMs, dt, wave.intensity);
+
+    // 8. 67 雪花暴风雪粒子（前层压在贴纸之上或交错更具空间感）
+    particles.renderSnow(ctx, font, palette);
+
+    // 9. 顶部当前时间 + 距跨年倒数（纯净拍摄模式下依然保留用户需求的核心时间与 202）
+    this.drawTopClock(ctx, width, height, clock, palette, font, settings.hideUi);
+
+    // 10. 倒计时巨字 10..1
+    if (isCountdown && clock.countdownSeconds > 0) {
+      this.drawCountdownOverlay(ctx, width, height, clock.countdownSeconds, palette, font, nowMs);
+    }
+
+    // 11. 跨年零点闪现「2026 → 2027」狂欢大字
+    if (bannerAlpha > 0.02) {
+      this.drawCelebrationBanner(ctx, width, height, palette, font, bannerAlpha, timeSec);
+    }
+
+    // 12. 可选：极客节奏挑战与挥舞能量槽 HUD（hideUi 开启时自动隐藏）
+    if (!settings.hideUi && settings.showRhythmHud) {
+      this.drawRhythmHud(ctx, width, height, wave, palette, font, isCelebration);
+    }
+
+    // 13. 能量满格 / 跨年零点闪白 & 色差边缘冲击
+    if (flashAlpha > 0.01) {
+      ctx.save();
+      ctx.globalAlpha = flashAlpha * 0.52;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(-30, -30, width + 60, height + 60);
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  private drawBackdrop(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    video: HTMLVideoElement | null,
+    isDemo: boolean,
+    settings: AppSettings,
+    palette: ColorTheme,
+    timeSec: number,
+    intensity: number,
+  ): void {
+    // 先铺底色
+    ctx.fillStyle = '#07070d';
+    ctx.fillRect(0, 0, width, height);
+
+    const hasVideo = !isDemo && video && video.readyState >= 2 && video.videoWidth > 0;
+
+    if (hasVideo) {
+      // 计算 cover 裁剪比例
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      const scale = Math.max(width / vw, height / vh);
+      const dw = vw * scale;
+      const dh = vh * scale;
+      const dx = (width - dw) / 2;
+      const dy = (height - dh) / 2;
+
+      ctx.save();
+      // 按滤镜模式设置实时 Canvas 滤镜
+      switch (settings.filterMode) {
+        case 'dark-neon':
+          ctx.filter = 'contrast(1.18) saturate(0.88) brightness(0.62)';
+          break;
+        case 'vaporwave':
+          ctx.filter = 'contrast(1.12) saturate(1.45) brightness(0.76) hue-rotate(-14deg)';
+          break;
+        case 'thermal':
+          ctx.filter = 'contrast(1.55) saturate(2.4) hue-rotate(175deg) brightness(0.82)';
+          break;
+        case 'noir-grain':
+          ctx.filter = 'grayscale(1) contrast(1.42) brightness(0.72)';
+          break;
+        case 'none':
+        default:
+          ctx.filter = 'none';
+          break;
+      }
+
+      if (settings.mirror) {
+        ctx.translate(width, 0);
+        ctx.scale(-1, 1);
+      }
+      ctx.drawImage(video, dx, dy, dw, dh);
+      ctx.restore();
+
+      // 叠加主题暗场色罩让 67 霓虹字炸裂跳出来
+      if (settings.filterMode === 'dark-neon') {
+        ctx.fillStyle = palette.bgTint;
+        ctx.fillRect(0, 0, width, height);
+      } else if (settings.filterMode === 'vaporwave') {
+        const grad = ctx.createLinearGradient(0, 0, width, height);
+        grad.addColorStop(0, 'rgba(255, 46, 151, 0.24)');
+        grad.addColorStop(1, 'rgba(0, 229, 255, 0.26)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, width, height);
+      } else if (settings.filterMode === 'noir-grain') {
+        const pat = ctx.createPattern(this.ensureGrainCanvas(), 'repeat');
+        if (pat) {
+          ctx.save();
+          ctx.globalAlpha = 0.72;
+          ctx.fillStyle = pat;
+          ctx.fillRect(0, 0, width, height);
+          ctx.restore();
+        }
+      }
+    } else {
+      // 演示模式：潮酷动态极光透视网格背景
+      const grad = ctx.createRadialGradient(
+        width * (0.32 + Math.sin(timeSec * 0.45) * 0.12),
+        height * 0.36,
+        20,
+        width * 0.5,
+        height * 0.5,
+        Math.max(width, height) * 0.85,
+      );
+      grad.addColorStop(0, this.hexToRgba(palette.primary, 0.22 + intensity * 0.18));
+      grad.addColorStop(0.45, this.hexToRgba(palette.glow, 0.18));
+      grad.addColorStop(1, '#06060c');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, width, height);
+
+      const grad2 = ctx.createRadialGradient(
+        width * (0.72 + Math.cos(timeSec * 0.4) * 0.12),
+        height * 0.65,
+        20,
+        width * 0.72,
+        height * 0.65,
+        Math.max(width, height) * 0.65,
+      );
+      grad2.addColorStop(0, this.hexToRgba(palette.secondary, 0.25 + intensity * 0.2));
+      grad2.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = grad2;
+      ctx.fillRect(0, 0, width, height);
+
+      // 赛博透视网格
+      ctx.save();
+      ctx.strokeStyle = this.hexToRgba(palette.accent, 0.1 + intensity * 0.08);
+      ctx.lineWidth = 1;
+      const horizonY = height * 0.58;
+      const step = Math.max(38, width / 16);
+      const offset = (timeSec * (28 + intensity * 90)) % step;
+      for (let i = -8; i <= 8; i++) {
+        ctx.beginPath();
+        ctx.moveTo(width * 0.5 + i * 24, horizonY);
+        ctx.lineTo(width * 0.5 + i * 190, height + 20);
+        ctx.stroke();
+      }
+      for (let y = horizonY + offset; y < height + 20; y += step * (0.35 + ((y - horizonY) / height) * 1.4)) {
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(width, y);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  private drawVignetteAndEdges(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    palette: ColorTheme,
+    intensity: number,
+    isCelebration: boolean,
+    beatPulse: number,
+  ): void {
+    const vig = ctx.createRadialGradient(
+      width / 2,
+      height / 2,
+      Math.min(width, height) * 0.3,
+      width / 2,
+      height / 2,
+      Math.max(width, height) * 0.72,
+    );
+    vig.addColorStop(0, 'rgba(0,0,0,0)');
+    vig.addColorStop(1, 'rgba(0,0,0,0.58)');
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, width, height);
+
+    const glowStrength = (isCelebration ? 0.25 : 0.05) + intensity * 0.45 + beatPulse * 0.2;
+    if (glowStrength > 0.08) {
+      ctx.save();
+      ctx.strokeStyle = palette.primary;
+      ctx.globalAlpha = Math.min(0.65, glowStrength * 0.55);
+      ctx.lineWidth = 10 + intensity * 14;
+      ctx.shadowColor = palette.secondary;
+      ctx.shadowBlur = 32;
+      ctx.strokeRect(0, 0, width, height);
+      ctx.restore();
+    }
+  }
+
+  private drawSkeletons(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    persons: PersonPose[],
+    hands: HandState[],
+    palette: ColorTheme,
+    intensity: number,
+  ): void {
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    for (const p of persons) {
+      const lm = p.landmarks;
+      ctx.lineWidth = 3 + intensity * 2;
+      ctx.strokeStyle = this.hexToRgba(palette.accent, 0.5 + intensity * 0.35);
+      ctx.shadowColor = palette.accent;
+      ctx.shadowBlur = 12 + intensity * 10;
+
+      for (const [a, b] of POSE_CONNECTIONS) {
+        const pa = lm[a];
+        const pb = lm[b];
+        if (!pa || !pb) continue;
+        if (pa.x < 0.01 || pa.x > 0.99 || pb.x < 0.01 || pb.x > 0.99) continue;
+        ctx.beginPath();
+        ctx.moveTo(pa.x * width, pa.y * height);
+        ctx.lineTo(pb.x * width, pb.y * height);
+        ctx.stroke();
+      }
+
+      // 关节点微光圆点
+      for (const idx of [11, 12, 13, 14, 15, 16]) {
+        const pt = lm[idx];
+        if (!pt) continue;
+        ctx.fillStyle = idx === 15 ? palette.primary : idx === 16 ? palette.secondary : '#ffffff';
+        ctx.beginPath();
+        ctx.arc(pt.x * width, pt.y * height, idx >= 15 ? 6 : 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 精密 21 点手部荧光线框
+    for (const h of hands) {
+      if (!h.landmarks || h.landmarks.length < 21) continue;
+      const color = h.label === '6' ? palette.primary : palette.secondary;
+      ctx.lineWidth = 2.2;
+      ctx.strokeStyle = this.hexToRgba(color, 0.78);
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 10;
+
+      for (const [a, b] of HAND_CONNECTIONS) {
+        const pa = h.landmarks[a];
+        const pb = h.landmarks[b];
+        ctx.beginPath();
+        ctx.moveTo(pa.x * width, pa.y * height);
+        ctx.lineTo(pb.x * width, pb.y * height);
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  private drawYearAnchor(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    settings: AppSettings,
+    palette: ColorTheme,
+    font: FontPreset,
+    clock: ClockSnapshot,
+    wave: WaveMetrics,
+    timeSec: number,
+    beatPulse: number,
+  ): void {
+    const isPortrait = height > width;
+    const baseSize = isPortrait
+      ? Math.max(46, Math.min(82, width * 0.145))
+      : Math.max(58, Math.min(118, width * 0.088));
+
+    const padX = isPortrait ? 20 : Math.max(28, width * 0.036);
+    const x = settings.yearPlacement === 'left' ? padX : width - padX;
+    const y = isPortrait ? height * 0.2 : height * 0.5;
+    const align: CanvasTextAlign = settings.yearPlacement === 'left' ? 'left' : 'right';
+
+    ctx.save();
+    ctx.translate(x, y);
+    const pulseScale = 1 + beatPulse * 0.04 + wave.intensity * 0.06;
+    ctx.scale(pulseScale, pulseScale);
+    if (font.skewX !== 0) {
+      ctx.transform(1, 0, Math.tan((font.skewX * Math.PI) / 180), 1, 0, 0);
+    }
+
+    ctx.font = `${font.weight} ${Math.round(baseSize)}px ${font.family}`;
+    ctx.textAlign = align;
+    ctx.textBaseline = 'middle';
+
+    // 主体「202」
+    const text202 = '202';
+    ctx.shadowColor = palette.accent;
+    ctx.shadowBlur = 24 + wave.intensity * 18;
+    ctx.lineWidth = Math.max(4, baseSize * font.strokeWidthRatio);
+    ctx.strokeStyle = 'rgba(6, 6, 12, 0.85)';
+    ctx.strokeText(text202, 0, 0);
+
+    const textGrad = ctx.createLinearGradient(0, -baseSize * 0.55, 0, baseSize * 0.55);
+    textGrad.addColorStop(0, '#ffffff');
+    textGrad.addColorStop(0.55, palette.accent);
+    textGrad.addColorStop(1, palette.primary);
+    ctx.fillStyle = textGrad;
+    ctx.fillText(text202, 0, 0);
+
+    // 故障重影
+    if (font.useGlitch || wave.intensity > 0.65) {
+      const shift = Math.sin(timeSec * 30) * (2 + wave.intensity * 5);
+      ctx.save();
+      ctx.globalAlpha = 0.42;
+      ctx.fillStyle = palette.secondary;
+      ctx.fillText(text202, shift, -2);
+      ctx.fillStyle = palette.accent;
+      ctx.fillText(text202, -shift, 2);
+      ctx.restore();
+    }
+
+    // 侧边小字槽位指示：日常待机显示虚线「6 / 7」，跨年狂欢态直接闪耀翻转成「6→7」或随挥舞切换！
+    const w202 = ctx.measureText(text202).width;
+    const slotOffsetY = baseSize * 0.64;
+    const labelFontSize = Math.max(13, Math.round(baseSize * 0.19));
+
+    ctx.font = `800 ${labelFontSize}px "Orbitron", "Syne", system-ui, sans-serif`;
+    ctx.shadowBlur = 10;
+
+    if (clock.phase === 'celebration') {
+      // 跨年态：在 202 旁边动态展示闪耀大号「6 → 7」/ 实时切换「2026 / 2027」
+      const activeDigit = wave.smoothedHz > 0.9 && Math.floor(timeSec * (1.8 + wave.smoothedHz)) % 2 === 0 ? '6' : '7';
+      const digitColor = activeDigit === '6' ? palette.primary : palette.secondary;
+      const dx = settings.yearPlacement === 'left' ? w202 + baseSize * 0.08 : -w202 - baseSize * 0.08;
+      ctx.font = `${font.weight} ${Math.round(baseSize * 1.04)}px ${font.family}`;
+      ctx.shadowColor = digitColor;
+      ctx.shadowBlur = 28;
+      ctx.lineWidth = Math.max(4, baseSize * font.strokeWidthRatio);
+      ctx.strokeStyle = 'rgba(6, 6, 12, 0.85)';
+      ctx.strokeText(activeDigit, dx, -Math.sin(timeSec * 6) * (3 + wave.intensity * 6));
+      ctx.fillStyle = digitColor;
+      ctx.fillText(activeDigit, dx, -Math.sin(timeSec * 6) * (3 + wave.intensity * 6));
+
+      ctx.font = `800 ${labelFontSize}px "Orbitron", "Syne", system-ui, sans-serif`;
+      ctx.fillStyle = palette.secondary;
+      ctx.fillText('2026 ⟶ 2027', 0, slotOffsetY);
+    } else {
+      ctx.fillStyle = this.hexToRgba('#ffffff', 0.72);
+      ctx.shadowColor = 'transparent';
+      ctx.fillText('举手拼 6 / 7', 0, slotOffsetY);
+    }
+
+    ctx.restore();
+  }
+
+  private drawHandStickers(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    frame: TrackingFrame,
+    settings: AppSettings,
+    palette: ColorTheme,
+    font: FontPreset,
+    nowMs: number,
+    dt: number,
+    intensity: number,
+  ): void {
+    const activeIds = new Set<string>();
+    const smoothRate = 1 - Math.exp(-18 * dt);
+
+    for (const h of frame.hands) {
+      activeIds.add(h.id);
+      const tx = h.anchor.x * width;
+      const ty = h.anchor.y * height;
+      const person = frame.persons.find((p) => p.personIndex === h.personIndex);
+      const shoulderFactor = person ? Math.max(0.78, Math.min(1.45, person.shoulderWidth / 0.2)) : 1;
+      const targetScale = h.raised ? (1 + intensity * 0.16) * shoulderFactor : 0;
+
+      const existing = this.stickers.get(h.id);
+      if (existing) {
+        existing.x += (tx - existing.x) * smoothRate;
+        existing.y += (ty - existing.y) * smoothRate;
+        existing.angle += (h.angle - existing.angle) * smoothRate;
+        existing.scale += (targetScale - existing.scale) * (1 - Math.exp(-14 * dt));
+        existing.alpha += ((h.raised ? 1 : 0) - existing.alpha) * (1 - Math.exp(-12 * dt));
+        existing.lastSeenMs = nowMs;
+        existing.label = h.label;
+        existing.anatomicalSide = h.anatomicalSide;
+        existing.personIndex = h.personIndex;
+      } else {
+        this.stickers.set(h.id, {
+          x: tx,
+          y: ty,
+          angle: h.angle,
+          scale: h.raised ? 0.35 : 0,
+          alpha: h.raised ? 0.85 : 0,
+          lastSeenMs: nowMs,
+          label: h.label,
+          anatomicalSide: h.anatomicalSide,
+          personIndex: h.personIndex,
+        });
+      }
+    }
+
+    // 淡出离开画面或放下的手部贴纸
+    for (const [id, st] of this.stickers.entries()) {
+      if (!activeIds.has(id)) {
+        st.alpha -= dt * 4.8;
+        st.scale *= Math.pow(0.2, dt);
+        if (st.alpha <= 0.02 || nowMs - st.lastSeenMs > 500) {
+          this.stickers.delete(id);
+          continue;
+        }
+      }
+
+      if (st.alpha <= 0.03 || st.scale <= 0.05) continue;
+
+      const baseDigitSize = Math.min(width, height) * 0.24 * settings.stickerScale;
+      const digitSize = Math.max(76, Math.min(250, baseDigitSize));
+      const color = st.label === '6' ? palette.primary : palette.secondary;
+      const oppColor = st.label === '6' ? palette.secondary : palette.primary;
+
+      ctx.save();
+      ctx.translate(st.x, st.y);
+      ctx.rotate(st.angle);
+      ctx.scale(st.scale, st.scale);
+      ctx.globalAlpha = Math.max(0, Math.min(1, st.alpha));
+
+      if (font.skewX !== 0) {
+        ctx.transform(1, 0, Math.tan((font.skewX * Math.PI) / 180), 1, 0, 0);
+      }
+
+      ctx.font = `${font.weight} ${Math.round(digitSize)}px ${font.family}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      // 外围柔光晕
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 36 + intensity * 24;
+
+      // 故障重影（特定字体或高速挥舞）
+      if (font.useGlitch || intensity > 0.55) {
+        const offset = 4 + intensity * 8;
+        ctx.save();
+        ctx.globalAlpha *= 0.5;
+        ctx.fillStyle = oppColor;
+        ctx.fillText(st.label, -offset, 2);
+        ctx.fillStyle = palette.accent;
+        ctx.fillText(st.label, offset, -2);
+        ctx.restore();
+      }
+
+      // 立体硬投影
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+      ctx.fillText(st.label, 8, 10);
+
+      // 高对比粗描边
+      ctx.lineWidth = Math.max(8, digitSize * font.strokeWidthRatio);
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = '#090910';
+      ctx.strokeText(st.label, 0, 0);
+
+      // 内部潮流渐变填充
+      const grad = ctx.createLinearGradient(0, -digitSize * 0.45, 0, digitSize * 0.45);
+      grad.addColorStop(0, '#ffffff');
+      grad.addColorStop(0.28, color);
+      grad.addColorStop(1, color);
+      ctx.fillStyle = grad;
+      ctx.fillText(st.label, 0, 0);
+
+      // 小徽章：真实左/右手标识（+多人 P1/P2/P3）
+      const sideBadge = st.anatomicalSide === 'Left' ? 'L' : 'R';
+      const badgeText = frame.persons.length > 1 ? `P${st.personIndex + 1}·${sideBadge}` : sideBadge;
+      ctx.shadowBlur = 0;
+      ctx.font = '800 13px "Orbitron", system-ui, sans-serif';
+      const bw = ctx.measureText(badgeText).width + 16;
+      const by = digitSize * 0.48;
+      ctx.fillStyle = 'rgba(10, 10, 18, 0.78)';
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.5;
+      this.roundRect(ctx, -bw / 2, by - 11, bw, 22, 11);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = color;
+      ctx.fillText(badgeText, 0, by + 0.5);
+
+      ctx.restore();
+    }
+  }
+
+  private drawTopClock(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    clock: ClockSnapshot,
+    palette: ColorTheme,
+    font: FontPreset,
+    hideUi: boolean,
+  ): void {
+    const isPortrait = height > width;
+    const topY = isPortrait ? Math.max(24, height * 0.032) : 22;
+    const timeSize = Math.max(22, Math.min(44, width * (isPortrait ? 0.068 : 0.032)));
+
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+
+    // 时间胶囊背景（轻盈半透明）
+    const capsuleW = Math.max(220, timeSize * 6.4);
+    const capsuleH = timeSize + 32;
+    ctx.fillStyle = 'rgba(6, 7, 14, 0.52)';
+    ctx.strokeStyle = this.hexToRgba(palette.accent, 0.36);
+    ctx.lineWidth = 1.5;
+    this.roundRect(ctx, width / 2 - capsuleW / 2, topY, capsuleW, capsuleH, capsuleH / 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // 实时时间 HH:MM:SS
+    ctx.font = `900 ${Math.round(timeSize)}px "Orbitron", ${font.family}`;
+    ctx.shadowColor = palette.accent;
+    ctx.shadowBlur = 16;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(clock.timeText, width / 2, topY + 10);
+
+    // 下行状态：日期 + 距离跨年倒数 / 模拟标签
+    let subText = `${clock.dateText} · ${clock.weekdayText}`;
+    if (clock.phase === 'celebration') {
+      subText = clock.isSimulated ? '模拟跨年狂欢中 · 2026 → 2027' : 'HAPPY NEW YEAR 2027!';
+    } else if (clock.phase === 'countdown') {
+      subText = clock.isSimulated ? '模拟跨年倒计时' : '即将迈入 2027';
+    } else if (clock.msUntil2027 > 0 && !hideUi) {
+      subText = `${clock.dateText} · 距 2027 ${formatDurationCompact(clock.msUntil2027)}`;
+    }
+
+    ctx.shadowBlur = 0;
+    ctx.font = '700 11px "Orbitron", "PingFang SC", system-ui, sans-serif';
+    ctx.fillStyle = clock.phase === 'celebration' ? palette.primary : this.hexToRgba('#ffffff', 0.78);
+    ctx.fillText(subText, width / 2, topY + timeSize + 13);
+    ctx.restore();
+  }
+
+  private drawCountdownOverlay(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    seconds: number,
+    palette: ColorTheme,
+    font: FontPreset,
+    nowMs: number,
+  ): void {
+    const frac = (nowMs % 1000) / 1000;
+    const scale = 1.35 - Math.min(1, frac * 2.2) * 0.35;
+    const size = Math.min(width, height) * 0.42;
+    const color = seconds <= 3 ? palette.secondary : palette.primary;
+
+    ctx.save();
+    ctx.translate(width / 2, height / 2);
+    ctx.scale(scale, scale);
+    ctx.font = `${font.weight} ${Math.round(size)}px ${font.family}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    ctx.shadowColor = color;
+    ctx.shadowBlur = 50;
+    ctx.lineWidth = 14;
+    ctx.strokeStyle = '#07070c';
+    ctx.strokeText(String(seconds), 0, 0);
+
+    ctx.fillStyle = color;
+    ctx.fillText(String(seconds), 0, 0);
+    ctx.restore();
+  }
+
+  private drawCelebrationBanner(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    palette: ColorTheme,
+    font: FontPreset,
+    alpha: number,
+    timeSec: number,
+  ): void {
+    const size = Math.min(width * 0.14, height * 0.16, 128);
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+    ctx.translate(width / 2, height * 0.5);
+    const scale = 1 + (1 - alpha) * 0.18;
+    ctx.scale(scale, scale);
+
+    ctx.font = `${font.weight} ${Math.round(size)}px ${font.family}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    const txt = '2026 → 2027';
+    ctx.shadowColor = palette.primary;
+    ctx.shadowBlur = 36;
+    ctx.lineWidth = 10;
+    ctx.strokeStyle = 'rgba(0,0,0,0.85)';
+    ctx.strokeText(txt, 0, 0);
+
+    const g = ctx.createLinearGradient(-width * 0.3, 0, width * 0.3, 0);
+    g.addColorStop(0, palette.primary);
+    g.addColorStop(0.5 + Math.sin(timeSec * 4) * 0.15, '#ffffff');
+    g.addColorStop(1, palette.secondary);
+    ctx.fillStyle = g;
+    ctx.fillText(txt, 0, 0);
+
+    ctx.font = '800 18px "Orbitron", "PingFang SC", system-ui, sans-serif';
+    ctx.shadowBlur = 12;
+    ctx.fillStyle = palette.accent;
+    ctx.fillText('上下交替挥舞双手 · 释放 67 暴风雪!', 0, size * 0.72);
+    ctx.restore();
+  }
+
+  private drawRhythmHud(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    wave: WaveMetrics,
+    palette: ColorTheme,
+    font: FontPreset,
+    isCelebration: boolean,
+  ): void {
+    const isPortrait = height > width;
+    const barW = Math.min(280, width * (isPortrait ? 0.52 : 0.24));
+    const x = isPortrait ? 16 : 26;
+    const y = isPortrait ? height - 150 : height - 122;
+
+    ctx.save();
+    // 面板背景
+    ctx.fillStyle = 'rgba(8, 9, 18, 0.62)';
+    ctx.strokeStyle = this.hexToRgba(wave.isAlternating ? palette.primary : palette.accent, 0.42);
+    ctx.lineWidth = 1.2;
+    this.roundRect(ctx, x, y, barW, 82, 16);
+    ctx.fill();
+    ctx.stroke();
+
+    // 标题与频率
+    ctx.font = '800 11px "Orbitron", "PingFang SC", system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = this.hexToRgba('#ffffff', 0.8);
+    ctx.fillText(
+      wave.isAlternating ? 'ALT WAVE · 交替挥舞 ×2' : isCelebration ? 'WAVE · 挥舞释放 67' : 'HYPE METER',
+      x + 14,
+      y + 18,
+    );
+
+    ctx.textAlign = 'right';
+    ctx.fillStyle = palette.primary;
+    ctx.fillText(`${wave.smoothedHz.toFixed(1)} Hz`, x + barW - 14, y + 18);
+
+    // 能量槽进度条
+    const trackX = x + 14;
+    const trackY = y + 30;
+    const trackW = barW - 28;
+    const trackH = 10;
+    ctx.fillStyle = 'rgba(255,255,255,0.12)';
+    this.roundRect(ctx, trackX, trackY, trackW, trackH, 5);
+    ctx.fill();
+
+    const fillW = Math.max(0, (trackW * Math.min(100, wave.hype)) / 100);
+    if (fillW > 2) {
+      const grad = ctx.createLinearGradient(trackX, 0, trackX + trackW, 0);
+      grad.addColorStop(0, palette.accent);
+      grad.addColorStop(0.55, palette.primary);
+      grad.addColorStop(1, palette.secondary);
+      ctx.fillStyle = grad;
+      ctx.shadowColor = palette.primary;
+      ctx.shadowBlur = 12;
+      this.roundRect(ctx, trackX, trackY, fillW, trackH, 5);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+    }
+
+    // 得分 / Combo / 评级
+    const grade = computeRhythmGrade(wave.score);
+    ctx.textAlign = 'left';
+    ctx.font = `700 13px "Orbitron", ${font.family}`;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(`SCORE ${wave.score}`, x + 14, y + 60);
+
+    ctx.textAlign = 'right';
+    ctx.fillStyle = wave.combo >= 8 ? palette.secondary : palette.accent;
+    ctx.fillText(`${wave.combo > 1 ? `${wave.combo} COMBO · ` : ''}${grade}`, x + barW - 14, y + 60);
+
+    ctx.font = '600 10px "Orbitron", system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = this.hexToRgba('#ffffff', 0.55);
+    ctx.fillText(`BEST ${wave.bestScore}`, x + 14, y + 75);
+
+    ctx.restore();
+  }
+
+  private roundRect(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    r: number,
+  ): void {
+    const rr = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+
+  private hexToRgba(hex: string, alpha: number): string {
+    const clean = hex.replace('#', '');
+    if (clean.length === 3) {
+      const r = Number.parseInt(clean[0] + clean[0], 16);
+      const g = Number.parseInt(clean[1] + clean[1], 16);
+      const b = Number.parseInt(clean[2] + clean[2], 16);
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+    if (clean.length === 6) {
+      const r = Number.parseInt(clean.slice(0, 2), 16);
+      const g = Number.parseInt(clean.slice(2, 4), 16);
+      const b = Number.parseInt(clean.slice(4, 6), 16);
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+    return `rgba(255, 255, 255, ${alpha})`;
+  }
+}
