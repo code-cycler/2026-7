@@ -504,9 +504,13 @@ export class SceneRenderer {
 
     // 主体「202」
     const text202 = '202';
-    if (!lowFx) {
+    if (lowFx) {
+      ctx.lineWidth = Math.max(8, baseSize * (font.strokeWidthRatio + 0.05));
+      ctx.strokeStyle = this.hexToRgba(palette.accent, 0.28);
+      ctx.strokeText(text202, 0, 0);
+    } else {
       ctx.shadowColor = palette.accent;
-      ctx.shadowBlur = 18 + wave.intensity * 12;
+      ctx.shadowBlur = 14 + wave.intensity * 8;
     }
     ctx.lineWidth = Math.max(4, baseSize * font.strokeWidthRatio);
     ctx.strokeStyle = 'rgba(6, 6, 12, 0.85)';
@@ -671,10 +675,15 @@ export class SceneRenderer {
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
 
-      // 外围柔光晕
-      if (!lowFx) {
+      // 双层描边发光：零 shadowBlur 同样霓虹感十足，大幅减少低端机/多人高分屏 GPU 模糊开销
+      if (lowFx) {
+        ctx.lineWidth = Math.max(12, digitSize * (font.strokeWidthRatio + 0.05));
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = this.hexToRgba(color, 0.34);
+        ctx.strokeText(st.label, 0, 0);
+      } else {
         ctx.shadowColor = color;
-        ctx.shadowBlur = 24 + intensity * 14;
+        ctx.shadowBlur = 18 + intensity * 10;
       }
 
       // 故障重影（特定字体或高速挥舞）

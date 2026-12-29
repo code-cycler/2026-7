@@ -13,8 +13,8 @@ export interface MotionCentroidResult {
   energy: number;
 }
 
-const GRID_W = 96;
-const GRID_H = 128;
+const GRID_W = 64;
+const GRID_H = 80;
 
 export class MotionTracker {
   private canvas: HTMLCanvasElement | null = null;
@@ -126,7 +126,7 @@ export class MotionTracker {
     const area = Math.max(1, (x1 - x0 + 1) * (y1 - y0 + 1));
     const activeRatio = activePixels / area;
     // 至少有 1.5% 的像素在剧烈运动才认为是真手在挥舞，防止画面抖动误吸附
-    if (activePixels < 10 || activeRatio < 0.015 || sumW < 6000) return null;
+    if (activePixels < 6 || activeRatio < 0.015 || sumW < 3000) return null;
 
     const nx = (sumX / sumW) / GRID_W;
     const ny = (sumY / sumW) / GRID_H;

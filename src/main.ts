@@ -330,6 +330,7 @@ class SixSevenApp {
   private autoLowFx = false;
   private perfSampleCount = 0;
   private perfSampleStartMs = 0;
+  private smoothRenderFps = 60;
   private lastStatusText = '';
   private lastFpsUpdateMs = 0;
   private cachedPalette = resolvePalette(
@@ -1381,15 +1382,15 @@ class SixSevenApp {
   }
 
   private handleResize(): void {
-    // 智能 DPR 上限：省电档 1.0，自动档 1.5（比 2.0 减少 44% 像素填充），画质档 2.0
+    // 智能 DPR 上限：省电档 1.0，自动档 1.25（比 2.0 减少 61% 像素填充，优先保障流畅），画质档 2.0
     const maxDpr =
       this.settings.perfMode === 'eco'
         ? 1
         : this.settings.perfMode === 'high'
           ? 2
           : this.autoLowFx
-            ? 1.15
-            : 1.5;
+            ? 1.0
+            : 1.25;
     const dpr = Math.min(maxDpr, window.devicePixelRatio || 1);
     const w = window.innerWidth;
     const h = window.innerHeight;
@@ -1411,19 +1412,21 @@ class SixSevenApp {
     const font = this.cachedFont;
     const lowFx = this.isLowFxActive();
 
-    // 自动性能调控器：每 1.5 秒评估真实平均帧率，动态启停高开销特效
+    // 自动性能调控器：每 1.2 秒评估真实平均帧率，优先保障流畅不掉帧
+    const instRenderFps = 1 / dt;
+    this.smoothRenderFps = this.smoothRenderFps * 0.9 + Math.min(120, instRenderFps) * 0.1;
     this.perfSampleCount += 1;
     const elapsedPerfMs = nowMs - this.perfSampleStartMs;
-    if (elapsedPerfMs >= 1500) {
+    if (elapsedPerfMs >= 1200) {
       const avgFps = (this.perfSampleCount * 1000) / elapsedPerfMs;
       this.perfSampleCount = 0;
       this.perfSampleStartMs = nowMs;
       if (this.settings.perfMode === 'auto') {
-        if (!this.autoLowFx && avgFps < 34) {
+        if (!this.autoLowFx && avgFps < 40) {
           this.autoLowFx = true;
           this.applyPerfBudget();
           this.handleResize();
-        } else if (this.autoLowFx && avgFps >= 52) {
+        } else if (this.autoLowFx && avgFps >= 54) {
           this.autoLowFx = false;
           this.applyPerfBudget();
           this.handleResize();
@@ -1466,7 +1469,7 @@ class SixSevenApp {
         mappingMode: this.settings.mappingMode,
         yearIsLeft,
         framingMode: this.settings.framingMode,
-        minDetectIntervalMs: lowFx ? 48 : 32,
+        minDetectIntervalMs: lowFx ? 46 : 33,
       });
     } else if (this.mode === 'demo') {
       frame = this.demo.step(nowMs, this.settings.mappingMode, clock.phase === 'celebration', yearIsLeft);
@@ -1584,7 +1587,7 @@ class SixSevenApp {
       }
       if (nowMs - this.lastFpsUpdateMs >= 250) {
         this.lastFpsUpdateMs = nowMs;
-        this.fpsBadge.textContent = `${Math.round(frame.fps || 0)} FPS`;
+        this.fpsBadge.textContent = `${Math.round(this.smoothRenderFps)} FPS`;
       }
     }
   };

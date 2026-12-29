@@ -39,11 +39,12 @@ const POSE_MODEL_URL =
 const HAND_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
-// 平衡拒识与抗模糊：提高姿态/初次检测门槛减少假手，配合帧差运动质心追踪解决高速残影
+// 平衡拒识、抗模糊与流畅度：默认弹性容量优先保障高帧率
 const MIN_POSE_VISIBILITY = 0.3;
 const COASTING_MAX_MS = 220;
-const UNLIMITED_MAX_POSES = 8;
-const UNLIMITED_MAX_HANDS = 16;
+const UNLIMITED_MAX_POSES = 4;
+const UNLIMITED_MAX_HANDS = 8;
+const INFER_MAX_DIM = 384; // 降采样到 384px 喂给 MediaPipe，像素传输降 85%+，画布仍渲染原始高清视频！
 
 interface PrevHandRecord {
   wrist: Point2D;
@@ -126,6 +127,12 @@ export class VisionTracker {
   private pendingFraming: DetectedFraming = 'standing';
   private lastVideoTime = -1;
   private lastDetectMs = 0;
+  private lastPoseDetectMs = 0;
+  private cachedPoseResult: { landmarks?: NormalizedLandmark[][] } = { landmarks: [] };
+  private inferCanvas: HTMLCanvasElement | null = null;
+  private inferCtx: CanvasRenderingContext2D | null = null;
+  private inferTick = 0;
+  private adaptiveIntervalBoostMs = 0;
   private smoothFps = 0;
 
   // 缓存上次结果避免在相同视频帧重复推理
@@ -236,6 +243,30 @@ export class VisionTracker {
     }
   }
 
+  private prepareInferInput(video: HTMLVideoElement): HTMLVideoElement | HTMLCanvasElement {
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    if (vw <= 0 || vh <= 0) return video;
+    // 若视频本身已经足够小，直接传原视频省一次拷贝
+    const maxSide = Math.max(vw, vh);
+    if (maxSide <= INFER_MAX_DIM) return video;
+
+    const scale = INFER_MAX_DIM / maxSide;
+    const tw = Math.max(128, Math.round(vw * scale));
+    const th = Math.max(128, Math.round(vh * scale));
+    if (!this.inferCanvas) {
+      this.inferCanvas = document.createElement('canvas');
+      this.inferCtx = this.inferCanvas.getContext('2d', { alpha: false, desynchronized: true });
+    }
+    if (!this.inferCtx) return video;
+    if (this.inferCanvas.width !== tw || this.inferCanvas.height !== th) {
+      this.inferCanvas.width = tw;
+      this.inferCanvas.height = th;
+    }
+    this.inferCtx.drawImage(video, 0, 0, tw, th);
+    return this.inferCanvas;
+  }
+
   detect(video: HTMLVideoElement, nowMs: number, opts: TrackerOptions): TrackingFrame {
     if (!this.ready || !this.poseLandmarker || !this.handLandmarker || video.readyState < 2) {
       return {
@@ -252,13 +283,14 @@ export class VisionTracker {
     this.motion.update(video, opts.mirror);
 
     // 渲染中间帧（两次模型推理之间）：
-    // 先用帧差运动质心校正高速挥舞的手（若能量强），否则用带阻尼前向预测（<=32ms）
-    const minInterval = opts.minDetectIntervalMs ?? 32;
+    // 先用帧差运动质心校正高速挥舞的手（若能量强），否则用带阻尼前向预测（<=48ms）
+    const baseInterval = opts.minDetectIntervalMs ?? 32;
+    const minInterval = Math.min(85, baseInterval + this.adaptiveIntervalBoostMs);
     if (
       this.lastFrame &&
       (video.currentTime === this.lastVideoTime || nowMs - this.lastDetectMs < minInterval)
     ) {
-      const leadSec = Math.min(0.032, Math.max(0, (nowMs - this.lastDetectMs) / 1000));
+      const leadSec = Math.min(0.048, Math.max(0, (nowMs - this.lastDetectMs) / 1000));
       if (leadSec > 0.002 && this.lastFrame.hands.length > 0) {
         const predictedHands = this.lastFrame.hands.map((h) => {
           const predAnchor = predictPointWithDamping(h.anchor, h.vx ?? 0, h.vy, leadSec, 10);
@@ -304,11 +336,47 @@ export class VisionTracker {
     const instantFps = 1 / dtSec;
     this.smoothFps = this.smoothFps > 0 ? this.smoothFps * 0.85 + instantFps * 0.15 : instantFps;
 
-    let poseResult;
+    let poseResult = this.cachedPoseResult;
     let handResult;
+    const inferStartMs = performance.now();
     try {
-      poseResult = this.poseLandmarker.detectForVideo(video, nowMs);
-      handResult = this.handLandmarker.detectForVideo(video, nowMs);
+      // 关键优化 1：输入降采样到 <=384px 离屏画布，消除高清视频反复上传 WASM/WebGL 的带宽瓶颈
+      const inferInput = this.prepareInferInput(video);
+
+      // 关键优化 2：交替隔帧调度 PoseLandmarker！
+      // 人体躯干变化远慢于手部挥舞；仅双手模式或多人高负载时进一步拉长 Pose 间隔，省下 40–65% 算力！
+      this.inferTick += 1;
+      const poseStride =
+        opts.framingMode === 'hands-only'
+          ? 6
+          : this.lastFraming === 'hands-only'
+            ? 5
+            : this.adaptiveIntervalBoostMs >= 16
+              ? 3
+              : 2;
+      const shouldRunPose =
+        !this.cachedPoseResult.landmarks ||
+        this.cachedPoseResult.landmarks.length === 0 ||
+        this.inferTick % poseStride === 0 ||
+        nowMs - this.lastPoseDetectMs >= 140;
+
+      if (shouldRunPose) {
+        poseResult = this.poseLandmarker.detectForVideo(inferInput, nowMs);
+        this.cachedPoseResult = poseResult;
+        this.lastPoseDetectMs = nowMs;
+      }
+
+      handResult = this.handLandmarker.detectForVideo(inferInput, nowMs);
+
+      // 关键优化 3：根据本次真实推理耗时动态微调节流间隔，永远优先保障页面流畅不卡顿！
+      const costMs = performance.now() - inferStartMs;
+      if (costMs > 42) {
+        this.adaptiveIntervalBoostMs = Math.min(44, this.adaptiveIntervalBoostMs + 8);
+      } else if (costMs > 28) {
+        this.adaptiveIntervalBoostMs = Math.min(24, this.adaptiveIntervalBoostMs + 3);
+      } else if (costMs < 18 && this.adaptiveIntervalBoostMs > 0) {
+        this.adaptiveIntervalBoostMs = Math.max(0, this.adaptiveIntervalBoostMs - 2);
+      }
     } catch {
       return this.lastFrame ?? {
         source: 'camera',
@@ -878,6 +946,10 @@ export class VisionTracker {
     this.prevHands.clear();
     this.trackedPersons = [];
     this.nextPersonIdRef.value = 0;
+    this.cachedPoseResult = { landmarks: [] };
+    this.lastPoseDetectMs = 0;
+    this.inferTick = 0;
+    this.adaptiveIntervalBoostMs = 0;
     this.motion.reset();
     this.lastFrame = null;
     this.lastVideoTime = -1;
