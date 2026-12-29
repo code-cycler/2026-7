@@ -9,7 +9,7 @@ import {
 import { ParticleSystem } from './render/particles.ts';
 import { SceneRenderer, computeVideoRect } from './render/renderer.ts';
 import { COLOR_THEMES, FILTER_PRESETS, FONT_PRESETS, getFontById, resolvePalette } from './themes.ts';
-import type { AppSettings, NewYearPhase, TrackingFrame } from './types.ts';
+import type { AppSettings, NewYearPhase, TrackingEngineMode, TrackingFrame } from './types.ts';
 import { SoundEngine } from './utils/audio.ts';
 import {
   CanvasRecorder,
@@ -53,6 +53,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   perfMode: 'auto',
   framingMode: 'auto',
   deviceProfile: 'auto', // 自动分端：默认电脑高帧，手机自动降画质省电
+  engineMode: 'yolox-primary', // 默认 YOLOX 主干 + ByteTrack + 光流；可在设置切回 mediapipe-hybrid 做 A/B 对比
 };
 
 function loadSettings(): AppSettings {
@@ -285,6 +286,13 @@ function createAppMarkup(t: Translations): string {
                 <button class="chip-btn" data-perf="auto" type="button">${t.perfAuto}</button>
                 <button class="chip-btn" data-perf="high" type="button">${t.perfHigh}</button>
                 <button class="chip-btn" data-perf="eco" type="button">${t.perfEco}</button>
+              </div>
+            </div>
+            <div class="control-row">
+              <span id="lbl-engine-mode">${t.engineModeLabel}</span>
+              <div class="chip-grid">
+                <button class="chip-btn" data-engine="yolox-primary" type="button">${t.engineYoloxPrimary}</button>
+                <button class="chip-btn" data-engine="mediapipe-hybrid" type="button">${t.engineMediapipeHybrid}</button>
               </div>
             </div>
             <div class="control-row">
@@ -594,6 +602,16 @@ class SixSevenApp {
     this.drawer.querySelectorAll<HTMLButtonElement>('[data-perf]').forEach((b) => {
       const k = b.dataset.perf;
       if (k && perfLabels[k]) b.textContent = perfLabels[k];
+    });
+    setText('lbl-engine-mode', t.engineModeLabel);
+    const engineLabels: Record<string, string> = {
+      'yolox-primary': t.engineYoloxPrimary,
+      'mediapipe-hybrid': t.engineMediapipeHybrid,
+    };
+    this.drawer.querySelectorAll<HTMLButtonElement>('[data-engine]').forEach((b) => {
+      const k = b.dataset.engine;
+      if (k && engineLabels[k]) b.textContent = engineLabels[k];
+      b.classList.toggle('active', b.dataset.engine === this.settings.engineMode);
     });
     setText('btn-reset-score', t.btnClear);
     setText('btn-mobile-overlay', `📱 ${t.btnMobileOpen}`);
@@ -940,6 +958,19 @@ class SixSevenApp {
         saveSettings(this.settings);
         this.applyPerfBudget();
         this.handleResize();
+        this.syncUiFromSettings();
+      });
+    });
+
+    this.drawer.querySelectorAll<HTMLButtonElement>('[data-engine]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.engine as TrackingEngineMode;
+        if (!mode || this.settings.engineMode === mode) return;
+        this.settings.engineMode = mode;
+        saveSettings(this.settings);
+        this.vision.resetTrackingState(true);
+        this.renderer.resetStickers();
+        this.resetDebugStats();
         this.syncUiFromSettings();
       });
     });
@@ -1555,6 +1586,8 @@ class SixSevenApp {
         priority: 'quality',
         forceInfer: true,
         forcedDtSec: stepSec,
+        engineMode: this.settings.engineMode,
+        showSkeleton: this.settings.showSkeleton,
       });
       cachedFrames.push({ timeSec: tSec, frame: this.cloneTrackingFrame(tracked) });
 
@@ -1810,6 +1843,9 @@ class SixSevenApp {
     this.drawer.querySelectorAll<HTMLButtonElement>('[data-perf]').forEach((b) => {
       b.classList.toggle('active', b.dataset.perf === this.settings.perfMode);
     });
+    this.drawer.querySelectorAll<HTMLButtonElement>('[data-engine]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.engine === this.settings.engineMode);
+    });
 
     this.drawer.querySelectorAll<HTMLButtonElement>('[data-theme]').forEach((b) => {
       b.classList.toggle('active', !this.settings.useCustomColors && b.dataset.theme === this.settings.themeId);
@@ -1990,6 +2026,8 @@ class SixSevenApp {
         enableOnnx: priority === 'quality' ? true : preset.enableOnnx,
         onnxIntervalMs: priority === 'quality' ? 45 : preset.onnxIntervalMs,
         enableRoiRescue: priority === 'quality' ? true : preset.enableRoiRescue,
+        engineMode: this.settings.engineMode,
+        showSkeleton: this.settings.showSkeleton,
         priority,
       });
     } else if (this.mode === 'demo') {
@@ -2262,6 +2300,7 @@ class SixSevenApp {
     const diag = this.vision.getDiagnostics();
     return {
       mode: this.mode,
+      engineMode: this.settings.engineMode,
       deviceProfile: resolveDeviceProfile(this.settings.deviceProfile, this.detectedDevice),
       mirror: this.settings.mirror,
       maxPeopleSetting: this.settings.maxPeople,
@@ -2286,6 +2325,9 @@ class SixSevenApp {
       onnxReady: diag.onnxReady,
       onnxProvider: diag.onnxProvider,
       onnxAvgInferMs: diag.onnxAvgInferMs,
+      opticalFlowHits: diag.opticalFlowHits,
+      byteTrackLowHits: diag.byteTrackLowHits,
+      yoloxBodyCount: diag.yoloxBodyCount,
       lowSpeedJitterMilli:
         this.dbgLowSpeedJitterCount > 0
           ? Number(((this.dbgLowSpeedJitterSum / this.dbgLowSpeedJitterCount) * 1000).toFixed(2))
@@ -2312,11 +2354,36 @@ class SixSevenApp {
       __sixSevenDebug?: {
         reset: () => void;
         getReport: () => Record<string, unknown>;
+        setEngineMode: (mode: TrackingEngineMode) => void;
+        setMaxPeople: (n: number) => void;
+        setShowSkeleton: (show: boolean) => void;
       };
     };
     win.__sixSevenDebug = {
       reset: () => this.resetDebugStats(),
       getReport: () => this.buildDebugReport(),
+      setEngineMode: (mode: TrackingEngineMode) => {
+        if (mode !== 'yolox-primary' && mode !== 'mediapipe-hybrid') return;
+        this.settings.engineMode = mode;
+        saveSettings(this.settings);
+        this.vision.resetTrackingState(true);
+        this.renderer.resetStickers();
+        this.resetDebugStats();
+        this.syncUiFromSettings();
+      },
+      setMaxPeople: (n: number) => {
+        this.settings.maxPeople = n;
+        saveSettings(this.settings);
+        this.vision.resetTrackingState(true);
+        this.renderer.resetStickers();
+        this.resetDebugStats();
+        this.syncUiFromSettings();
+      },
+      setShowSkeleton: (show: boolean) => {
+        this.settings.showSkeleton = Boolean(show);
+        saveSettings(this.settings);
+        this.syncUiFromSettings();
+      },
     };
   }
 

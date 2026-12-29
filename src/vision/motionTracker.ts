@@ -204,6 +204,23 @@ export class MotionTracker {
     return { width: GRID_W, height: GRID_H, rgba: this.lastRgba };
   }
 
+  /**
+   * 零拷贝暴露最新/上一帧低分辨率灰度图（供局部 ZNCC 模板光流追踪使用）。
+   * 注意：update() 末尾已翻转 useBufA，因此最新帧位于 !useBufA 对应缓冲。
+   */
+  getLumaGrid(): {
+    width: number;
+    height: number;
+    curr: Uint8Array;
+    prev: Uint8Array;
+    hasPrev: boolean;
+  } | null {
+    if (!this.hasPrev) return null;
+    const curr = this.useBufA ? this.bufB : this.bufA;
+    const prev = this.useBufA ? this.bufA : this.bufB;
+    return { width: GRID_W, height: GRID_H, curr, prev, hasPrev: this.ready };
+  }
+
   /** 更新当前视频帧的灰度差分图与平均亮度 */
   update(video: HTMLVideoElement, mirror: boolean): void {
     if (!this.ensureCanvas() || !this.ctx || video.readyState < 2) return;

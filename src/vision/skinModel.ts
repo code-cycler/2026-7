@@ -43,6 +43,7 @@ export class SkinColorModel {
   private meanCr = 148;
   private varCb = 42;
   private varCr = 42;
+  private covCbCr = 0;
   private calibrated = false;
   private lastUpdateMs = -1;
 
@@ -55,12 +56,20 @@ export class SkinColorModel {
     return true;
   }
 
-  getStats(): { meanCb: number; meanCr: number; varCb: number; varCr: number; calibrated: boolean } {
+  getStats(): {
+    meanCb: number;
+    meanCr: number;
+    varCb: number;
+    varCr: number;
+    covCbCr: number;
+    calibrated: boolean;
+  } {
     return {
       meanCb: this.meanCb,
       meanCr: this.meanCr,
       varCb: this.varCb,
       varCr: this.varCr,
+      covCbCr: this.covCbCr,
       calibrated: this.calibrated,
     };
   }
@@ -83,6 +92,7 @@ export class SkinColorModel {
     let sumCr = 0;
     let sumCb2 = 0;
     let sumCr2 = 0;
+    let sumCbCr = 0;
 
     for (const box of faceBoxes) {
       const bw = box.x2 - box.x1;
@@ -115,6 +125,7 @@ export class SkinColorModel {
           sumCr += cr;
           sumCb2 += cb * cb;
           sumCr2 += cr * cr;
+          sumCbCr += cb * cr;
         }
       }
     }
@@ -125,18 +136,24 @@ export class SkinColorModel {
     const batchMeanCr = sumCr / count;
     const batchVarCb = Math.max(16, sumCb2 / count - batchMeanCb * batchMeanCb);
     const batchVarCr = Math.max(16, sumCr2 / count - batchMeanCr * batchMeanCr);
+    const rawCov = sumCbCr / count - batchMeanCb * batchMeanCr;
+    const maxCov = 0.88 * Math.sqrt(batchVarCb * batchVarCr);
+    const batchCov = clamp(rawCov, -maxCov, maxCov);
 
     if (!this.calibrated) {
       this.meanCb = batchMeanCb;
       this.meanCr = batchMeanCr;
       this.varCb = batchVarCb;
       this.varCr = batchVarCr;
+      this.covCbCr = batchCov;
     } else {
       const alpha = 0.25;
       this.meanCb = this.meanCb * (1 - alpha) + batchMeanCb * alpha;
       this.meanCr = this.meanCr * (1 - alpha) + batchMeanCr * alpha;
       this.varCb = this.varCb * (1 - alpha) + batchVarCb * alpha;
       this.varCr = this.varCr * (1 - alpha) + batchVarCr * alpha;
+      const mergedMaxCov = 0.88 * Math.sqrt(Math.max(16, this.varCb) * Math.max(16, this.varCr));
+      this.covCbCr = clamp(this.covCbCr * (1 - alpha) + batchCov * alpha, -mergedMaxCov, mergedMaxCov);
     }
 
     this.calibrated = true;
@@ -171,8 +188,15 @@ export class SkinColorModel {
     const y0 = Math.max(0, Math.floor(iy1 * height));
     const y1 = Math.min(height - 1, Math.ceil(iy2 * height) - 1);
 
-    const tolCb = clamp(2.5 * Math.sqrt(Math.max(16, this.varCb)), 15, 28);
-    const tolCr = clamp(2.5 * Math.sqrt(Math.max(16, this.varCr)), 15, 28);
+    // 正则化 2×2 协方差矩阵，精确刻画光照变化下 Cb/Cr 斜椭圆肤色分布（马氏距离² <= 6.25 ≈ 2.5σ）
+    const sVarCb = clamp(this.varCb, 36, 140);
+    const sVarCr = clamp(this.varCr, 36, 140);
+    const scaleCb = Math.sqrt(sVarCb / Math.max(16, this.varCb));
+    const scaleCr = Math.sqrt(sVarCr / Math.max(16, this.varCr));
+    const maxCov = 0.88 * Math.sqrt(sVarCb * sVarCr);
+    const sCov = clamp(this.covCbCr * scaleCb * scaleCr, -maxCov, maxCov);
+    const det = Math.max(1e-3, sVarCb * sVarCr - sCov * sCov);
+    const mahalanobis2Thresh = 6.25;
 
     let sampleCount = 0;
     let skinCount = 0;
@@ -192,9 +216,10 @@ export class SkinColorModel {
         }
 
         if (luma < 18 || luma > 248) continue;
-        const nCb = (cb - this.meanCb) / tolCb;
-        const nCr = (cr - this.meanCr) / tolCr;
-        if (nCb * nCb + nCr * nCr <= 1.0) {
+        const dCb = cb - this.meanCb;
+        const dCr = cr - this.meanCr;
+        const m2 = (sVarCr * dCb * dCb - 2 * sCov * dCb * dCr + sVarCb * dCr * dCr) / det;
+        if (m2 <= mahalanobis2Thresh) {
           skinCount += 1;
         }
       }
@@ -217,6 +242,7 @@ export class SkinColorModel {
     this.meanCr = 148;
     this.varCb = 42;
     this.varCr = 42;
+    this.covCbCr = 0;
     this.calibrated = false;
     this.lastUpdateMs = -1;
   }

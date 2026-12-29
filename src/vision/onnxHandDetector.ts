@@ -27,6 +27,16 @@ export interface OnnxRegionBox {
   kind: 'head' | 'face';
 }
 
+export interface OnnxBodyBox {
+  cx: number;
+  cy: number;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  score: number;
+}
+
 export interface OnnxDetectorStatus {
   ready: boolean;
   loading: boolean;
@@ -136,6 +146,71 @@ function nmsRegionBoxes(boxes: OnnxRegionBox[], iouThresh = 0.5): OnnxRegionBox[
     if (!suppress) kept.push(box);
   }
   return kept;
+}
+
+function nmsBodyBoxes(boxes: OnnxBodyBox[], iouThresh = 0.5): OnnxBodyBox[] {
+  if (boxes.length <= 1) return boxes;
+  const sorted = [...boxes].sort((a, b) => b.score - a.score);
+  const kept: OnnxBodyBox[] = [];
+  for (const box of sorted) {
+    let suppress = false;
+    for (const k of kept) {
+      if (calcRectIou(box, k) > iouThresh) {
+        suppress = true;
+        break;
+      }
+    }
+    if (!suppress) kept.push(box);
+  }
+  return kept;
+}
+
+/**
+ * 解析 PINTO 442 YOLOX 输出中的 Body(0) 框，按 mirror 翻转 X 并执行 NMS。
+ */
+export function parseYoloxBodyBoxes(
+  raw: Float32Array | number[],
+  inputW: number,
+  inputH: number,
+  mirror: boolean,
+  scoreThresh = 0.35,
+): OnnxBodyBox[] {
+  const safeW = Math.max(1, inputW);
+  const safeH = Math.max(1, inputH);
+  const rowCount = Math.floor(raw.length / 7);
+  if (rowCount <= 0) return [];
+
+  const bodies: OnnxBodyBox[] = [];
+  for (let i = 0; i < rowCount; i++) {
+    const off = i * 7;
+    const classId = Math.round(raw[off + 1]);
+    if (classId !== 0) continue;
+
+    const score = raw[off + 2];
+    if (!Number.isFinite(score) || score < scoreThresh) continue;
+
+    const nx1 = clamp01(raw[off + 3] / safeW);
+    const ny1 = clamp01(raw[off + 4] / safeH);
+    const nx2 = clamp01(raw[off + 5] / safeW);
+    const ny2 = clamp01(raw[off + 6] / safeH);
+    const bw = nx2 - nx1;
+    const bh = ny2 - ny1;
+    if (bw < 0.05 || bw > 0.98 || bh < 0.08 || bh > 0.98) continue;
+
+    const sx1 = mirror ? 1 - nx2 : nx1;
+    const sx2 = mirror ? 1 - nx1 : nx2;
+    bodies.push({
+      cx: (sx1 + sx2) * 0.5,
+      cy: (ny1 + ny2) * 0.5,
+      x1: sx1,
+      y1: ny1,
+      x2: sx2,
+      y2: ny2,
+      score,
+    });
+  }
+
+  return nmsBodyBoxes(bodies, 0.5);
 }
 
 /**
@@ -345,11 +420,13 @@ export class OnnxHandDetector {
   private inFlight = false;
   private lastRunStartMs = 0;
   private latestBoxes: OnnxHandBox[] = [];
+  private latestBodyBoxes: OnnxBodyBox[] = [];
   private latestHeadFaceBoxes: OnnxRegionBox[] = [];
   private latestHasPerson = false;
   private latestTimestampMs = -1;
   private latestCaptureMs = -1;
   private latestVideoTime = -1;
+  private resultSeq = 0;
   private smoothInferMs = 0;
   private disposed = false;
 
@@ -421,7 +498,7 @@ export class OnnxHandDetector {
           this.useWorker = true;
           this.inputW = msg.inputW;
           this.inputH = msg.inputH;
-          this.provider = 'wasm';
+          this.provider = msg.provider;
           this.ready = true;
           finish(true);
           return;
@@ -433,11 +510,13 @@ export class OnnxHandDetector {
           if (!meta || this.disposed) return;
           if (meta.generation === this.generation) {
             this.latestBoxes = msg.boxes;
+            this.latestBodyBoxes = msg.bodyBoxes;
             this.latestHeadFaceBoxes = msg.headFaceBoxes;
             this.latestHasPerson = msg.hasPerson;
             this.latestTimestampMs = meta.nowMs;
             this.latestCaptureMs = meta.captureMs;
             this.latestVideoTime = meta.captureVideoTime;
+            this.resultSeq += 1;
             this.smoothInferMs =
               this.smoothInferMs > 0 ? this.smoothInferMs * 0.8 + msg.costMs * 0.2 : msg.costMs;
           }
@@ -628,7 +707,8 @@ export class OnnxHandDetector {
         const out = results[this.outputName];
         const data = out?.data;
         if (data instanceof Float32Array) {
-          this.latestBoxes = parseYoloxPostOutput(data, this.inputW, this.inputH, mirror, 0.24);
+          this.latestBoxes = parseYoloxPostOutput(data, this.inputW, this.inputH, mirror, 0.18);
+          this.latestBodyBoxes = parseYoloxBodyBoxes(data, this.inputW, this.inputH, mirror, 0.35);
           this.latestHeadFaceBoxes = parseYoloxHeadFaceBoxes(
             data,
             this.inputW,
@@ -640,6 +720,7 @@ export class OnnxHandDetector {
           this.latestTimestampMs = nowMs;
           this.latestCaptureMs = captureMs;
           this.latestVideoTime = captureVideoTime;
+          this.resultSeq += 1;
         }
         const cost = performance.now() - t0;
         this.smoothInferMs = this.smoothInferMs > 0 ? this.smoothInferMs * 0.8 + cost * 0.2 : cost;
@@ -699,7 +780,11 @@ export class OnnxHandDetector {
       const data = results[this.outputName]?.data;
       const boxes =
         data instanceof Float32Array
-          ? parseYoloxPostOutput(data, this.inputW, this.inputH, mirror, 0.24)
+          ? parseYoloxPostOutput(data, this.inputW, this.inputH, mirror, 0.18)
+          : [];
+      const bodyBoxes =
+        data instanceof Float32Array
+          ? parseYoloxBodyBoxes(data, this.inputW, this.inputH, mirror, 0.35)
           : [];
       const headFaceBoxes =
         data instanceof Float32Array
@@ -708,11 +793,13 @@ export class OnnxHandDetector {
       const hasPerson =
         data instanceof Float32Array ? detectYoloxPersonPresence(data, 0.35) : false;
       this.latestBoxes = boxes;
+      this.latestBodyBoxes = bodyBoxes;
       this.latestHeadFaceBoxes = headFaceBoxes;
       this.latestHasPerson = hasPerson;
       this.latestTimestampMs = nowMs;
       this.latestCaptureMs = nowMs;
       this.latestVideoTime = video.currentTime;
+      this.resultSeq += 1;
       const cost = performance.now() - t0;
       this.smoothInferMs = this.smoothInferMs > 0 ? this.smoothInferMs * 0.8 + cost * 0.2 : cost;
       return boxes;
@@ -721,34 +808,51 @@ export class OnnxHandDetector {
     }
   }
 
-  /** 获取仍新鲜可用的 ONNX 全向手框、精确推理延迟、人体在场标志及头脸框 */
+  /** 获取仍新鲜可用的 ONNX 全向手框、精确推理延迟、人体/头脸框及结果序号 */
   getFreshResult(
     nowMs: number,
     videoCurrentTime: number,
     maxAgeMs = 120,
   ): {
     boxes: OnnxHandBox[];
+    bodyBoxes: OnnxBodyBox[];
     ageMs: number;
     hasPerson: boolean;
     headFaceBoxes: OnnxRegionBox[];
+    seqId: number;
   } {
     if (!this.ready || this.latestTimestampMs < 0) {
-      return { boxes: [], ageMs: 0, hasPerson: false, headFaceBoxes: [] };
+      return { boxes: [], bodyBoxes: [], ageMs: 0, hasPerson: false, headFaceBoxes: [], seqId: 0 };
     }
     const refMs = this.latestCaptureMs >= 0 ? this.latestCaptureMs : this.latestTimestampMs;
     const ageMs = Math.max(0, nowMs - refMs);
     if (ageMs > maxAgeMs) {
-      return { boxes: [], ageMs: 0, hasPerson: false, headFaceBoxes: [] };
+      return { boxes: [], bodyBoxes: [], ageMs: 0, hasPerson: false, headFaceBoxes: [], seqId: 0 };
     }
-    if (Math.abs(videoCurrentTime - this.latestVideoTime) > 0.2) {
-      return { boxes: [], ageMs: 0, hasPerson: false, headFaceBoxes: [] };
+    if (Math.abs(videoCurrentTime - this.latestVideoTime) > 0.25) {
+      return { boxes: [], bodyBoxes: [], ageMs: 0, hasPerson: false, headFaceBoxes: [], seqId: 0 };
     }
     return {
       boxes: this.latestBoxes,
+      bodyBoxes: this.latestBodyBoxes,
       ageMs,
       hasPerson: this.latestHasPerson,
       headFaceBoxes: this.latestHeadFaceBoxes,
+      seqId: this.resultSeq,
     };
+  }
+
+  /** 获取近期有效的 Body(0) 框 */
+  getRecentBodyBoxes(
+    nowMs: number,
+    videoCurrentTime: number,
+    maxAgeMs = 450,
+  ): OnnxBodyBox[] {
+    if (!this.ready || this.latestTimestampMs < 0) return [];
+    const refMs = this.latestCaptureMs >= 0 ? this.latestCaptureMs : this.latestTimestampMs;
+    if (Math.max(0, nowMs - refMs) > maxAgeMs) return [];
+    if (Math.abs(videoCurrentTime - this.latestVideoTime) > 0.35) return [];
+    return this.latestBodyBoxes;
   }
 
   /** 获取近期有效的 Head/Face 排除框（较手框允许更长窗口，避免异步间隙脸区闪烁消失） */
@@ -772,11 +876,13 @@ export class OnnxHandDetector {
   reset(): void {
     this.generation += 1;
     this.latestBoxes = [];
+    this.latestBodyBoxes = [];
     this.latestHeadFaceBoxes = [];
     this.latestHasPerson = false;
     this.latestTimestampMs = -1;
     this.latestCaptureMs = -1;
     this.latestVideoTime = -1;
+    this.resultSeq = 0;
     this.lastRunStartMs = 0;
   }
 

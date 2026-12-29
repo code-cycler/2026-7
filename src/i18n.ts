@@ -44,6 +44,9 @@ export interface Translations {
   deviceAuto: string;
   deviceDesktop: string;
   deviceMobile: string;
+  engineModeLabel: string;
+  engineYoloxPrimary: string;
+  engineMediapipeHybrid: string;
   toastSwitchDevice: (profile: 'auto' | 'desktop' | 'mobile') => string;
   btnImportVideo: string;
   btnImportShort: string;
@@ -197,6 +200,9 @@ const ZH: Translations = {
   deviceAuto: '自动',
   deviceDesktop: '电脑',
   deviceMobile: '手机省电',
+  engineModeLabel: '识别引擎',
+  engineYoloxPrimary: 'YOLOX 主干 (快)',
+  engineMediapipeHybrid: 'MediaPipe 混合',
   toastSwitchDevice: (profile) =>
     profile === 'desktop'
       ? '已切换为电脑高帧模式（重开摄像头生效）'
@@ -374,6 +380,9 @@ const EN: Translations = {
   deviceAuto: 'Auto',
   deviceDesktop: 'Desktop',
   deviceMobile: 'Mobile Lite',
+  engineModeLabel: 'Tracking Engine',
+  engineYoloxPrimary: 'YOLOX Primary (Fast)',
+  engineMediapipeHybrid: 'MediaPipe Hybrid',
   toastSwitchDevice: (profile) =>
     profile === 'desktop'
       ? 'Switched to Desktop 60fps mode (restart camera to apply)'

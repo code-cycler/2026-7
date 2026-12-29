@@ -28,11 +28,16 @@ import {
   OnnxHandDetector,
   detectYoloxPersonPresence,
   nmsHandBoxes,
+  parseYoloxBodyBoxes,
   parseYoloxHeadFaceBoxes,
   parseYoloxPostOutput,
   rgbaToYoloxBgrFloat32,
+  type OnnxBodyBox,
   type OnnxHandBox,
+  type OnnxRegionBox,
 } from '../src/vision/onnxHandDetector.ts';
+import { associateByteTrack, buildYoloxPersonCorridors } from '../src/vision/byteTrack.ts';
+import { PatchTracker } from '../src/vision/patchTracker.ts';
 import { SkinColorModel, rgbToYCbCr } from '../src/vision/skinModel.ts';
 import { sideToLabel } from '../src/vision/tracker.ts';
 import {
@@ -1521,4 +1526,176 @@ test('OnnxHandDetector stays safe on reset/dispose and reports worker flag off b
   assert.deepEqual(det.getRecentHeadFaceBoxes(1000, 1.0), []);
   det.dispose();
   assert.equal(det.isReady(), false);
+});
+
+test('parseYoloxBodyBoxes extracts Body(0), mirrors X, filters tiny boxes, and runs NMS', () => {
+  const raw = new Float32Array([
+    0, 0, 0.9, 32, 32, 160, 288, // Body(0) -> [0.1,0.1,0.5,0.9]
+    0, 0, 0.65, 36, 36, 156, 284, // 重叠低分 Body -> NMS 抑制
+    0, 0, 0.85, 224, 64, 288, 256, // 第二个 Body -> [0.7,0.2,0.9,0.8]
+    0, 0, 0.92, 10, 10, 20, 24, // 超小噪点过滤
+    0, 3, 0.95, 50, 50, 120, 120, // Hand(3) 忽略
+  ]);
+  const unmirrored = parseYoloxBodyBoxes(raw, 320, 320, false, 0.35);
+  assert.equal(unmirrored.length, 2);
+  assert.ok(Math.abs(unmirrored[0].cx - 0.3) < 0.005);
+  assert.ok(Math.abs(unmirrored[1].cx - 0.8) < 0.005);
+
+  const mirrored = parseYoloxBodyBoxes(raw, 320, 320, true, 0.35);
+  assert.equal(mirrored.length, 2);
+  assert.ok(Math.abs(mirrored[0].cx - 0.7) < 0.005);
+  assert.ok(Math.abs(mirrored[1].cx - 0.2) < 0.005);
+});
+
+test('SkinColorModel 2x2 Mahalanobis covariance rejects off-diagonal tinted clutter and keeps true skin', () => {
+  const w = 40;
+  const h = 40;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  const paintRect = (x1: number, y1: number, x2: number, y2: number, r: number, g: number, b: number) => {
+    for (let y = Math.floor(y1 * h); y < Math.ceil(y2 * h); y++) {
+      for (let x = Math.floor(x1 * w); x < Math.ceil(x2 * w); x++) {
+        const p = (y * w + x) * 4;
+        rgba[p] = r;
+        rgba[p + 1] = g;
+        rgba[p + 2] = b;
+        rgba[p + 3] = 255;
+      }
+    }
+  };
+  // 构造沿负相关方向分布的人脸肤色样本（亮度/红黄偏移同时改变 Cb 与 Cr）
+  for (let y = 4; y < 18; y++) {
+    for (let x = 4; x < 18; x++) {
+      const t = ((x - 4) + (y - 4)) / 26; // 0..1
+      const p = (y * w + x) * 4;
+      rgba[p] = Math.round(180 + t * 45);
+      rgba[p + 1] = Math.round(125 + t * 40);
+      rgba[p + 2] = Math.round(108 + t * 18);
+      rgba[p + 3] = 255;
+    }
+  }
+  paintRect(0.6, 0.1, 0.9, 0.4, 210, 152, 122); // 真实肤色手
+  paintRect(0.1, 0.6, 0.4, 0.9, 232, 234, 236); // 白色塑料袋
+  paintRect(0.6, 0.6, 0.9, 0.9, 130, 165, 220); // 浅蓝塑料袋
+
+  const model = new SkinColorModel();
+  const grid = { width: w, height: h, rgba };
+  model.updateFromFaceBoxes(grid, [{ x1: 0.1, y1: 0.1, x2: 0.45, y2: 0.45 }], 1000);
+  const stats = model.getStats();
+  assert.equal(stats.calibrated, true);
+  assert.ok(Number.isFinite(stats.covCbCr) && stats.covCbCr !== 0, `Expected non-zero covCbCr, got ${stats.covCbCr}`);
+
+  const handRes = model.evaluateRegion(grid, { x1: 0.6, y1: 0.1, x2: 0.9, y2: 0.4 }, 1100);
+  const whiteRes = model.evaluateRegion(grid, { x1: 0.1, y1: 0.6, x2: 0.4, y2: 0.9 }, 1100);
+  const blueRes = model.evaluateRegion(grid, { x1: 0.6, y1: 0.6, x2: 0.9, y2: 0.9 }, 1100);
+  assert.ok(handRes.skinRatio > 0.8);
+  assert.ok(whiteRes.skinRatio < 0.1);
+  assert.ok(blueRes.skinRatio < 0.1);
+});
+
+test('PatchTracker tracks textured patch across shift and brightness drift, rejects flat background', () => {
+  const w = 80;
+  const h = 96;
+  const makeFrame = (ox: number, oy: number, gain: number, offset: number): Uint8Array => {
+    const buf = new Uint8Array(w * h);
+    buf.fill(Math.max(0, Math.min(255, Math.round(40 * gain + offset))));
+    for (let dy = -6; dy <= 6; dy++) {
+      for (let dx = -6; dx <= 6; dx++) {
+        const px = ox + dx;
+        const py = oy + dy;
+        if (px < 0 || px >= w || py < 0 || py >= h) continue;
+        // 棋盘 + 圆盘复合纹理
+        const v = (Math.hypot(dx, dy) < 5 ? 170 : 90) + ((dx + dy) % 2 === 0 ? 30 : -20);
+        buf[py * w + px] = Math.max(0, Math.min(255, Math.round(v * gain + offset)));
+      }
+    }
+    return buf;
+  };
+
+  const pt = new PatchTracker();
+  const f0 = makeFrame(30, 40, 1.0, 0);
+  const okInit = pt.updateTemplate('p0-Left', { x: 30 / w, y: 40 / h }, f0, w, h, 100);
+  assert.equal(okInit, true);
+
+  // 平移 (+4, -6) 且整体亮度漂移，ZNCC 应仍高相关命中
+  const f1 = makeFrame(34, 34, 1.2, 18);
+  const res = pt.track('p0-Left', f1, w, h, { x: 32 / w, y: 36 / h }, 0.12, 0.18, 0, 1);
+  assert.ok(res !== null && res.corr > 0.8, `Expected corr > 0.8, got ${res?.corr}`);
+  assert.ok(Math.abs(res!.point.x * w - 34) <= 1.1, `Expected x≈34, got ${res!.point.x * w}`);
+  assert.ok(Math.abs(res!.point.y * h - 34) <= 1.1, `Expected y≈34, got ${res!.point.y * h}`);
+
+  // 平坦无纹理帧禁止更新模板
+  const flat = new Uint8Array(w * h);
+  flat.fill(120);
+  assert.equal(pt.updateTemplate('flat', { x: 0.5, y: 0.5 }, flat, w, h, 200), false);
+});
+
+test('associateByteTrack separates high birth from low rescue and enforces multi-person corridors', () => {
+  const corridors = [
+    { personIndex: 0, cx: 0.25, cy: 0.5, shoulderWidth: 0.2, minX: 0, maxX: 0.5 },
+    { personIndex: 1, cx: 0.75, cy: 0.5, shoulderWidth: 0.2, minX: 0.5, maxX: 1.0 },
+  ];
+  const tracks = [
+    {
+      id: 'p0-Left',
+      personIndex: 0,
+      side: 'Left' as const,
+      anchor: { x: 0.2, y: 0.48 },
+      predictedAnchor: { x: 0.2, y: 0.44 },
+      lastBox: { x1: 0.14, y1: 0.38, x2: 0.26, y2: 0.52 },
+      seenStreak: 5,
+      ageMs: 40,
+      everLockedOutsideFace: true,
+    },
+    {
+      id: 'p1-Right',
+      personIndex: 1,
+      side: 'Right' as const,
+      anchor: { x: 0.8, y: 0.5 },
+      predictedAnchor: { x: 0.8, y: 0.5 },
+      lastBox: { x1: 0.74, y1: 0.42, x2: 0.86, y2: 0.58 },
+      seenStreak: 4,
+      ageMs: 40,
+      everLockedOutsideFace: true,
+    },
+  ];
+  const detections: OnnxHandBox[] = [
+    // 低分模糊帧（0.23）靠近 p0-Left -> Stage 2 救回
+    { cx: 0.21, cy: 0.43, x1: 0.15, y1: 0.36, x2: 0.27, y2: 0.5, score: 0.23, handedness: -1 },
+    // 高分帧（0.82）落在 p1-Right -> Stage 1 匹配
+    { cx: 0.81, cy: 0.5, x1: 0.75, y1: 0.42, x2: 0.87, y2: 0.58, score: 0.82, handedness: -1 },
+    // 远处低分杂物（0.25）-> 不得进入 matchedLow，也不得进入 unmatchedHigh 出生
+    { cx: 0.46, cy: 0.15, x1: 0.42, y1: 0.1, x2: 0.5, y2: 0.2, score: 0.25, handedness: -1 },
+    // 新高分真手（0.76）落在 p0 右侧 -> unmatchedHigh 允许后续出生流程审查
+    { cx: 0.36, cy: 0.48, x1: 0.31, y1: 0.41, x2: 0.41, y2: 0.55, score: 0.76, handedness: -1 },
+  ];
+
+  const res = associateByteTrack(detections, tracks, corridors);
+  assert.equal(res.matchedHigh.length, 1);
+  assert.equal(res.matchedHigh[0].trackId, 'p1-Right');
+  assert.equal(res.matchedLow.length, 1);
+  assert.equal(res.matchedLow[0].trackId, 'p0-Left');
+  assert.deepEqual(res.unmatchedHigh, [3]);
+  assert.equal(res.unmatchedTrackIds.length, 0);
+});
+
+test('buildYoloxPersonCorridors isolates trio bodies and falls back to Head box on close-up', () => {
+  const bodies: OnnxBodyBox[] = [
+    { cx: 0.2, cy: 0.55, x1: 0.08, y1: 0.15, x2: 0.32, y2: 0.95, score: 0.9 },
+    { cx: 0.5, cy: 0.55, x1: 0.38, y1: 0.15, x2: 0.62, y2: 0.95, score: 0.88 },
+    { cx: 0.8, cy: 0.55, x1: 0.68, y1: 0.15, x2: 0.92, y2: 0.95, score: 0.86 },
+  ];
+  const ref = { value: 0 };
+  const trio = buildYoloxPersonCorridors(bodies, [], [], 1000, ref, 0);
+  assert.equal(trio.corridors.length, 3);
+  assert.ok(trio.corridors[0].maxX <= trio.corridors[1].minX + 1e-6);
+  assert.ok(trio.corridors[1].maxX <= trio.corridors[2].minX + 1e-6);
+
+  // 无 Body 仅头框（超近景特写）自动补齐单人护栏
+  const headOnly: OnnxRegionBox[] = [
+    { cx: 0.48, cy: 0.32, x1: 0.38, y1: 0.18, x2: 0.58, y2: 0.46, score: 0.92, kind: 'head' },
+  ];
+  const solo = buildYoloxPersonCorridors([], headOnly, [], 1000, { value: 0 }, 1);
+  assert.equal(solo.corridors.length, 1);
+  assert.equal(solo.corridors[0].personIndex, 0);
+  assert.ok(solo.corridors[0].shoulderWidth >= 0.4);
 });

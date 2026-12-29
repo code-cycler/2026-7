@@ -8,6 +8,8 @@ export type PerfMode = 'auto' | 'high' | 'eco';
 
 export type FramingMode = 'auto' | 'seated' | 'standing' | 'hands-only';
 
+export type TrackingEngineMode = 'yolox-primary' | 'mediapipe-hybrid';
+
 export type DeviceProfileMode = 'auto' | 'desktop' | 'mobile';
 
 export type ResolvedDeviceProfile = 'desktop' | 'mobile';
@@ -165,4 +167,5 @@ export interface AppSettings {
   perfMode: PerfMode;
   framingMode: FramingMode;
   deviceProfile: DeviceProfileMode;
+  engineMode: TrackingEngineMode;
 }

@@ -12,6 +12,7 @@ import type {
   MappingMode,
   PersonPose,
   Point2D,
+  TrackingEngineMode,
   TrackingFrame,
 } from '../types.ts';
 import {
@@ -19,8 +20,19 @@ import {
   computeRoiCropBox,
   mapRoiPointToNormalized,
 } from './lowLightEnhance.ts';
+import {
+  associateByteTrack,
+  buildYoloxPersonCorridors,
+  type ByteTrackSnapshot,
+  type YoloxPersonCorridor,
+} from './byteTrack.ts';
 import { MotionTracker } from './motionTracker.ts';
-import { OnnxHandDetector, type OnnxHandBox } from './onnxHandDetector.ts';
+import {
+  OnnxHandDetector,
+  type OnnxBodyBox,
+  type OnnxHandBox,
+} from './onnxHandDetector.ts';
+import { PatchTracker } from './patchTracker.ts';
 import { SkinColorModel } from './skinModel.ts';
 import {
   HandKalman2D,
@@ -87,6 +99,8 @@ interface PrevHandRecord {
   vy: number;
   lastSeenMs: number;
   lastMotionHitMs: number;
+  lastFlowHitMs: number;
+  lastBox?: { x1: number; y1: number; x2: number; y2: number };
   seenStreak: number;
   outlierStreak: number;
   everLockedOutsideFace: boolean;
@@ -135,6 +149,10 @@ export interface TrackerOptions {
   onnxIntervalMs?: number;
   /** 是否启用单人局部 ROI 放大补检（手机省电模式可关闭） */
   enableRoiRescue?: boolean;
+  /** 识别引擎模式：yolox-primary（默认主干，快）或 mediapipe-hybrid */
+  engineMode?: TrackingEngineMode;
+  /** 是否开启荧光骨架显示（yolox-primary 模式下仅开启时才跑 PoseLandmarker Full） */
+  showSkeleton?: boolean;
 }
 
 function mapPoint(pt: NormalizedLandmark, mirror: boolean): Point2D {
@@ -205,6 +223,14 @@ export class VisionTracker {
   private onnx = new OnnxHandDetector();
   private skinModel = new SkinColorModel();
   private clutterSuppressor = new StaticClutterSuppressor();
+  private patchTracker = new PatchTracker();
+  private lastConsumedOnnxSeq = -1;
+  private opticalFlowHits = 0;
+  private byteTrackLowHits = 0;
+  private lastYoloxBodyCount = 0;
+  private lastYoloxDetectMs = 0;
+  private cachedBodyBoxes: OnnxBodyBox[] = [];
+  private cachedBodyBoxesMs = -1;
   private cachedFaceRegions: FaceExclusionBox[] = [];
   private cachedFaceRegionsMs = -1;
 
@@ -240,6 +266,9 @@ export class VisionTracker {
       this.faceRejectedCount = 0;
       this.skinRejectedCount = 0;
       this.clutterRejectedCount = 0;
+      this.opticalFlowHits = 0;
+      this.byteTrackLowHits = 0;
+      this.lastYoloxBodyCount = 0;
       this.lastFraming = 'standing';
       this.pendingFraming = 'standing';
       this.framingStableCount = 0;
@@ -247,6 +276,11 @@ export class VisionTracker {
     }
     this.skinModel.reset();
     this.clutterSuppressor.reset();
+    this.patchTracker.reset();
+    this.lastConsumedOnnxSeq = -1;
+    this.lastYoloxDetectMs = 0;
+    this.cachedBodyBoxes = [];
+    this.cachedBodyBoxesMs = -1;
     this.cachedFaceRegions = [];
     this.cachedFaceRegionsMs = -1;
     this.onnx.reset();
@@ -291,6 +325,9 @@ export class VisionTracker {
     faceRejectedCount: number;
     skinRejectedCount: number;
     clutterRejectedCount: number;
+    opticalFlowHits: number;
+    byteTrackLowHits: number;
+    yoloxBodyCount: number;
     faceCalibrated: boolean;
     onnxReady: boolean;
     onnxProvider: string;
@@ -304,6 +341,9 @@ export class VisionTracker {
       faceRejectedCount: this.faceRejectedCount,
       skinRejectedCount: this.skinRejectedCount,
       clutterRejectedCount: this.clutterRejectedCount,
+      opticalFlowHits: this.opticalFlowHits,
+      byteTrackLowHits: this.byteTrackLowHits,
+      yoloxBodyCount: this.lastYoloxBodyCount,
       faceCalibrated: this.skinModel.isCalibrated(),
       onnxReady: onnxStatus.ready,
       onnxProvider: onnxStatus.provider,
@@ -601,8 +641,18 @@ export class VisionTracker {
       this.resetTrackingState(false);
     }
 
-    // 每帧更新超轻量低分辨率帧差图（<0.3ms），供高速挥舞残影磁铁吸附
+    // 每帧更新超轻量低分辨率帧差图（<0.3ms），供高速挥舞残影磁铁吸附与 ZNCC 局部光流追踪
     this.motion.update(video, opts.mirror);
+
+    // 方案 3 实验主干：YOLOX-Nano + ByteTrack + ZNCC 局部光流（未开骨架时跳过主线程 MediaPipe Pose/Hand）
+    const engineMode = opts.engineMode ?? 'yolox-primary';
+    if (engineMode === 'yolox-primary' && opts.enableOnnx !== false) {
+      if (!this.onnx.isReady()) {
+        void this.onnx.init();
+      } else {
+        return this.detectYoloxPrimary(video, nowMs, opts);
+      }
+    }
 
     // 渲染中间帧（两次模型推理之间）：
     // 彻底移除帧差质心暴力覆写（根治 60fps 高速来回抽动），仅在高速时沿平滑速度做微幅运动学预测
@@ -1018,7 +1068,8 @@ export class VisionTracker {
           );
         }
         const onnxRes = this.onnx.getFreshResult(nowMs, video.currentTime, 120);
-        onnxBoxes = onnxRes.boxes;
+        // mediapipe-hybrid 旧路径保持 0.24 过滤口径，不吃 0.18 的 ByteTrack Stage 2 候选框
+        onnxBoxes = onnxRes.boxes.filter((b) => b.score >= 0.24);
         onnxAgeMs = onnxRes.ageMs;
         onnxHasPerson = onnxRes.hasPerson;
         const recentHeadFaces = this.onnx.getRecentHeadFaceBoxes(nowMs, video.currentTime, 450);
@@ -2093,7 +2144,12 @@ export class VisionTracker {
             ? EDGE_COASTING_MAX_MS
             : COASTING_MAX_MS;
 
-      if (ageMs <= maxCoastMs && rec.raised && rec.seenStreak >= 2) {
+        // 仅允许高置信且已连续稳定 >= 3 帧（或单人 >= 2 帧）的轨迹短时滑行，消除闪现幽灵
+        const canCoast =
+          ageMs <= maxCoastMs &&
+          rec.raised &&
+          rec.seenStreak >= (isMultiScene ? 3 : 2);
+        if (canCoast) {
         const lbl = sideToLabel(rec.slotSide, opts.mappingMode, yearIsLeft);
         if (singleLockDuringCoast && seenCoastingLabels.has(lbl)) continue;
 
@@ -2392,6 +2448,758 @@ export class VisionTracker {
     return false;
   }
 
+  /**
+   * 方案 3 主干路径：YOLOX-Nano（Web Worker / WebGPU-or-WASM）+ ByteTrack 两阶段关联 + ZNCC 局部光流补帧。
+   * - 默认隐藏骨架（showSkeleton=false）时完全跳过主线程 MediaPipe Pose/Hand，彻底解放主线程至 50–60 FPS。
+   * - 仅当用户手动开启荧光骨架时，才按隔帧节奏调用 PoseLandmarker 生成骨架叠加层。
+   */
+  private detectYoloxPrimary(
+    video: HTMLVideoElement,
+    nowMs: number,
+    opts: TrackerOptions,
+  ): TrackingFrame {
+    const dtSec = opts.forcedDtSec
+      ? Math.min(0.15, Math.max(0.008, opts.forcedDtSec))
+      : this.lastYoloxDetectMs > 0
+        ? Math.min(0.15, Math.max(0.008, (nowMs - this.lastYoloxDetectMs) / 1000))
+        : 1 / 60;
+    this.lastYoloxDetectMs = nowMs;
+    this.lastVideoTime = video.currentTime;
+    const dtMs = dtSec * 1000;
+    const instFps = 1 / dtSec;
+    this.smoothFps = this.smoothFps > 0 ? this.smoothFps * 0.85 + instFps * 0.15 : instFps;
+    this.inferTick += 1;
+
+    const yearIsLeft = opts.yearIsLeft ?? true;
+    const priority = opts.forceInfer ? 'quality' : (opts.priority ?? 'fps');
+
+    // 1) 按需骨架：仅 showSkeleton === true 时才跑主线程 PoseLandmarker
+    let persons: PersonPose[] = [];
+    if (opts.showSkeleton && this.poseLandmarker) {
+      const shouldRunPose =
+        opts.forceInfer ||
+        !this.cachedPoseResult.landmarks ||
+        this.cachedPoseResult.landmarks.length === 0 ||
+        this.inferTick % 2 === 0 ||
+        nowMs - this.lastPoseDetectMs >= 90;
+      if (shouldRunPose) {
+        try {
+          const inferInput = this.prepareInferInput(video, priority, Boolean(opts.forceInfer), opts.inferMaxDim);
+          const inferTs = Math.max(this.lastInferTsMs + 1, Math.round(nowMs));
+          this.lastInferTsMs = inferTs;
+          this.cachedPoseResult = this.poseLandmarker.detectForVideo(inferInput, inferTs);
+          this.lastPoseDetectMs = nowMs;
+        } catch {
+          // 骨架可选，异常不影响主干手部追踪
+        }
+      }
+      const rawPoses = this.cachedPoseResult.landmarks ?? [];
+      persons = rawPoses
+        .filter((lmList) => lmList[11] && lmList[12])
+        .slice(0, opts.maxPeople > 0 ? opts.maxPeople : UNLIMITED_MAX_POSES)
+        .map((lmList, idx) => {
+          const pts = lmList.map((lm) => mapPoint(lm, opts.mirror));
+          const leftShoulder = isVisible(lmList[11], 0.24) ? pts[11] : undefined;
+          const rightShoulder = isVisible(lmList[12], 0.24) ? pts[12] : undefined;
+          const shoulderWidth =
+            leftShoulder && rightShoulder ? Math.max(0.08, pointDist(leftShoulder, rightShoulder)) : 0.22;
+          const nose = isVisible(lmList[0], 0.25) ? pts[0] : undefined;
+          const facePts: Point2D[] = [];
+          for (let fi = 0; fi <= 10; fi++) {
+            if (isVisible(lmList[fi], 0.25)) facePts.push(pts[fi]);
+          }
+          return {
+            personIndex: idx,
+            landmarks: pts,
+            shoulderWidth,
+            nose,
+            faceBox: computePoseFaceBox(facePts, shoulderWidth, nose),
+            leftShoulder,
+            rightShoulder,
+            leftElbow: isVisible(lmList[13], 0.22) ? pts[13] : undefined,
+            rightElbow: isVisible(lmList[14], 0.22) ? pts[14] : undefined,
+            leftWrist: isVisible(lmList[15], MIN_POSE_VISIBILITY) ? pts[15] : undefined,
+            rightWrist: isVisible(lmList[16], MIN_POSE_VISIBILITY) ? pts[16] : undefined,
+          };
+        });
+    }
+
+    // 2) 非阻塞调度后台 ONNX Worker 全频率运行（WebGPU 可达 3–6ms，WASM 约 18–25ms）
+    if (!opts.forceInfer) {
+      const targetInterval = opts.onnxIntervalMs ? Math.min(opts.onnxIntervalMs, 18) : 16;
+      this.onnx.scheduleIfIdle(
+        video,
+        nowMs,
+        opts.mirror,
+        this.motion.getAverageLuma(),
+        targetInterval,
+      );
+    }
+
+    const onnxRes = this.onnx.getFreshResult(nowMs, video.currentTime, 240);
+    const recentHeadFaces = this.onnx.getRecentHeadFaceBoxes(nowMs, video.currentTime, 450);
+    const recentBodies = this.onnx.getRecentBodyBoxes(nowMs, video.currentTime, 450);
+
+    if (recentBodies.length > 0) {
+      this.cachedBodyBoxes = recentBodies;
+      this.cachedBodyBoxesMs = nowMs;
+    }
+    const activeBodies =
+      recentBodies.length > 0
+        ? recentBodies
+        : this.cachedBodyBoxesMs >= 0 && nowMs - this.cachedBodyBoxesMs <= 450
+          ? this.cachedBodyBoxes
+          : [];
+    this.lastYoloxBodyCount = activeBodies.length;
+
+    // 3) 构建脸区排除框与刷新 2×2 全协方差马氏肤色模型
+    const freshFaceRegions: FaceExclusionBox[] = [];
+    const skinCalBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+    for (const hf of recentHeadFaces) {
+      freshFaceRegions.push({ x1: hf.x1, y1: hf.y1, x2: hf.x2, y2: hf.y2, kind: hf.kind });
+      if (hf.kind === 'face') skinCalBoxes.push(hf);
+    }
+    for (const p of persons) {
+      if (p.faceBox) {
+        freshFaceRegions.push({ ...p.faceBox, kind: 'pose' });
+        skinCalBoxes.push(p.faceBox);
+      }
+    }
+    if (freshFaceRegions.length > 0) {
+      this.cachedFaceRegions = freshFaceRegions;
+      this.cachedFaceRegionsMs = nowMs;
+    }
+    const frameFaceRegions =
+      freshFaceRegions.length > 0
+        ? freshFaceRegions
+        : this.cachedFaceRegionsMs >= 0 && nowMs - this.cachedFaceRegionsMs <= 450
+          ? this.cachedFaceRegions
+          : [];
+
+    const hasNewOnnx = onnxRes.seqId > 0 && onnxRes.seqId !== this.lastConsumedOnnxSeq;
+    const colorGrid = this.motion.getColorGrid();
+    const lumaGrid = this.motion.getLumaGrid();
+    if (
+      colorGrid &&
+      skinCalBoxes.length > 0 &&
+      (!this.skinModel.isCalibrated(nowMs) || (hasNewOnnx && this.inferTick % 5 === 1))
+    ) {
+      this.skinModel.updateFromFaceBoxes(colorGrid, skinCalBoxes, nowMs);
+    }
+
+    // 4) 由 YOLOX Body/Head/Face 构建人物专属水平护栏
+    const { corridors, updatedTracked } = buildYoloxPersonCorridors(
+      activeBodies,
+      recentHeadFaces,
+      this.trackedPersons,
+      nowMs,
+      this.nextPersonIdRef,
+      opts.maxPeople,
+    );
+    this.trackedPersons = updatedTracked;
+    this.lastCorridors = corridors;
+    const corridorById = new Map<number, YoloxPersonCorridor>(
+      corridors.map((c) => [c.personIndex, c]),
+    );
+    const isMultiScene = corridors.length >= 2;
+    const hasPersonContext = corridors.length > 0 || onnxRes.hasPerson;
+
+    // 推断拍摄构图（无 Body 且仅头/无头视为近景 hands-only 或 seated）
+    let activeFraming: DetectedFraming;
+    if (opts.framingMode && opts.framingMode !== 'auto') {
+      activeFraming = opts.framingMode;
+      this.lastFraming = activeFraming;
+    } else if (activeBodies.length > 0) {
+      const topBody = activeBodies[0];
+      const bh = topBody.y2 - topBody.y1;
+      activeFraming = bh >= 0.72 ? 'standing' : 'seated';
+      this.lastFraming = activeFraming;
+    } else if (recentHeadFaces.length > 0) {
+      activeFraming = 'seated';
+      this.lastFraming = activeFraming;
+    } else {
+      activeFraming = 'hands-only';
+      this.lastFraming = activeFraming;
+    }
+
+    const activeHandIds = this.reuseActiveHandIds;
+    const usedScreenSlots = this.reuseUsedSlots;
+    activeHandIds.clear();
+    usedScreenSlots.clear();
+    const hands: HandState[] = [];
+
+    const isNearBodyOrTorso = (pt: Point2D, corr: YoloxPersonCorridor | undefined): boolean => {
+      if (!corr) return false;
+      if (corr.bodyBox) {
+        const b = corr.bodyBox;
+        const bw = b.x2 - b.x1;
+        const bh = b.y2 - b.y1;
+        const padX = Math.max(0.14, bw * 0.42);
+        const padY = Math.max(0.1, bh * 0.2);
+        return (
+          pt.x >= b.x1 - padX &&
+          pt.x <= b.x2 + padX &&
+          pt.y >= b.y1 - padY &&
+          pt.y <= b.y2 + padY
+        );
+      }
+      return (
+        Math.abs(pt.x - corr.cx) <= Math.max(0.32, corr.shoulderWidth * 1.45) &&
+        pt.y >= Math.max(0.16, corr.cy - 0.35)
+      );
+    };
+
+    const getEstAngle = (anchor: Point2D, corr: YoloxPersonCorridor | undefined, side: 'Left' | 'Right'): number => {
+      const shoulderX = corr
+        ? side === 'Left'
+          ? corr.cx - corr.shoulderWidth * 0.42
+          : corr.cx + corr.shoulderWidth * 0.42
+        : anchor.x;
+      const shoulderY = corr ? corr.cy + 0.04 : anchor.y + 0.18;
+      const dx = anchor.x - shoulderX;
+      const dy = anchor.y - shoulderY;
+      return Math.max(-0.72, Math.min(0.72, (Math.atan2(dy, dx) + Math.PI / 2) * 0.65));
+    };
+
+    // 5) 消费新 ONNX 推理结果 → ByteTrack 两阶段关联（高分出生 / 低分仅续命）
+    if (hasNewOnnx) {
+      this.lastConsumedOnnxSeq = onnxRes.seqId;
+      const soloCorr = corridors[0];
+      const validBoxes = onnxRes.boxes.filter((box) => {
+        if (!isValidOnnxHandBox(box)) return false;
+        if (!isMultiScene && soloCorr && Math.abs(box.cx - soloCorr.cx) > Math.max(0.36, soloCorr.shoulderWidth * 1.75)) {
+          return false;
+        }
+        return true;
+      });
+
+      const snapshots: ByteTrackSnapshot[] = [];
+      for (const [k, rec] of this.prevHands.entries()) {
+        const ageMs = nowMs - rec.lastSeenMs;
+        if (ageMs > 460) continue;
+        const predSec = Math.min(0.12, Math.max(0.008, ageMs / 1000));
+        snapshots.push({
+          id: k,
+          personIndex: rec.personIndex,
+          side: rec.slotSide,
+          anchor: rec.anchor,
+          predictedAnchor: predictPointWithDamping(rec.anchor, rec.vx, rec.vy, predSec, 8, true),
+          lastBox: rec.lastBox,
+          seenStreak: rec.seenStreak,
+          ageMs,
+          everLockedOutsideFace: rec.everLockedOutsideFace,
+        });
+      }
+
+      const recentTrackedAge = 380;
+      const bt = associateByteTrack(validBoxes, snapshots, corridors, {
+        highThresh: 0.34,
+        lowThresh: 0.18,
+        maxAgeLowMs: recentTrackedAge,
+      });
+
+      const applyMatchedBox = (box: OnnxHandBox, trackId: string, isLowStage: boolean) => {
+        const existing = this.prevHands.get(trackId);
+        if (!existing) return;
+        const corr = corridorById.get(existing.personIndex);
+        let rawAnchor = clampToVisibleEdge(computeOnnxBoxAnchor(box));
+        const inFace = isPointInFaceExclusionZone(rawAnchor, undefined, frameFaceRegions, box);
+        const handSpeed = Math.hypot(existing.vx, existing.vy);
+        const faceDwell = inFace ? existing.faceDwellMs + dtMs : 0;
+        const nearBody = isNearBodyOrTorso(rawAnchor, corr);
+
+        if (
+          !canPassFaceGate({
+            inFace,
+            everLockedOutsideFace: existing.everLockedOutsideFace,
+            handSpeed,
+            hasArmLink: nearBody,
+            dwellInFaceMs: faceDwell,
+          })
+        ) {
+          this.faceRejectedCount += 1;
+          return;
+        }
+
+        const boxMotion = this.motion.getRegionMotionEnergy({ x: box.cx, y: box.cy }, 0.08, 0.12);
+        const isFastBlur = boxMotion >= 0.16;
+        if (!nearBody && !isFastBlur) {
+          const skin = this.skinModel.evaluateRegion(colorGrid, box, nowMs);
+          if (skin.calibrated && skin.skinRatio < 0.08) {
+            this.skinRejectedCount += 1;
+            return;
+          }
+        }
+
+        // ONNX 异步滞后顺向微幅补偿（限幅 <= 0.03）
+        if (onnxRes.ageMs > 4 && existing.seenStreak >= 2) {
+          const ageSec = Math.min(0.055, onnxRes.ageMs / 1000);
+          const compDy = existing.vy * ageSec;
+          if (Math.sign(compDy) === Math.sign(rawAnchor.y - existing.anchor.y)) {
+            rawAnchor = clampToVisibleEdge({
+              x: rawAnchor.x + Math.max(-0.018, Math.min(0.018, existing.vx * ageSec * 0.3)),
+              y: rawAnchor.y + Math.max(-0.03, Math.min(0.03, compDy)),
+            });
+          }
+        }
+
+        existing.seenStreak = Math.min(20, existing.seenStreak + 1);
+        existing.faceDwellMs = faceDwell;
+        if (!inFace && existing.seenStreak >= 2) {
+          existing.everLockedOutsideFace = true;
+        }
+        existing.lastBox = { x1: box.x1, y1: box.y1, x2: box.x2, y2: box.y2 };
+        existing.lastSource = 'onnx';
+
+        const deadzoned = applyLowSpeedDeadzone(
+          existing.anchor,
+          rawAnchor,
+          handSpeed,
+          0.0055,
+          0.013,
+        );
+        if (!existing.kalman.isInitialized()) {
+          existing.kalman.reset(deadzoned.x, deadzoned.y, 0, 0);
+        } else {
+          existing.kalman.predict(dtSec, true);
+        }
+        const kf = existing.kalman.update(deadzoned.x, deadzoned.y, isLowStage ? 1.1 : 0.62);
+        const anchor: Point2D = { x: kf.x, y: kf.y };
+        const angle = existing.angleFilter.filter(getEstAngle(anchor, corr, existing.slotSide), nowMs);
+        const { vx, vy } = this.computeSmoothedVelocity(existing, anchor, kf.vx, kf.vy, dtSec, false);
+
+        existing.anchor = anchor;
+        existing.wrist = anchor;
+        existing.angle = angle;
+        existing.vx = vx;
+        existing.vy = vy;
+        existing.lastSeenMs = nowMs;
+        existing.raised = anchor.y < 0.96;
+        existing.label = sideToLabel(existing.slotSide, opts.mappingMode, yearIsLeft);
+        if (boxMotion >= 0.14) existing.lastMotionHitMs = nowMs;
+
+        // 非脸区且较清晰框刷新 ZNCC 光流模板
+        if (lumaGrid && !inFace && box.score >= 0.34) {
+          this.patchTracker.updateTemplate(
+            trackId,
+            anchor,
+            lumaGrid.curr,
+            lumaGrid.width,
+            lumaGrid.height,
+            nowMs,
+          );
+        }
+
+        activeHandIds.add(trackId);
+        usedScreenSlots.add(trackId);
+        if (existing.seenStreak < 2) return;
+
+        if (isLowStage) this.byteTrackLowHits += 1;
+        this.onnxHandHits += 1;
+        hands.push({
+          id: trackId,
+          personIndex: existing.personIndex,
+          anatomicalSide: existing.slotSide,
+          label: existing.label,
+          anchor,
+          wrist: anchor,
+          angle,
+          raised: true,
+          confidence: Math.max(0.56, box.score),
+          vx,
+          vy,
+          timestamp: nowMs,
+        });
+      };
+
+      for (const m of bt.matchedHigh) {
+        applyMatchedBox(validBoxes[m.detIndex], m.trackId, false);
+      }
+      for (const m of bt.matchedLow) {
+        applyMatchedBox(validBoxes[m.detIndex], m.trackId, true);
+      }
+
+      // Stage 1 未匹配的高分框 → 四重拒识门控后允许新建轨迹（低分框绝不出生！）
+      const highBirths = bt.unmatchedHigh
+        .map((idx) => validBoxes[idx])
+        .sort((a, b) => b.score - a.score);
+
+      for (const box of highBirths) {
+        if (
+          hands.some(
+            (h) => Math.hypot(h.anchor.x - box.cx, h.anchor.y - box.cy) < 0.085,
+          )
+        ) {
+          continue;
+        }
+
+        let ownerPid = 0;
+        let ownerCx = 0.5;
+        let ownerCorr: YoloxPersonCorridor | undefined;
+        if (isMultiScene) {
+          const matchedCorr = corridors.find(
+            (c) => box.cx >= c.minX - 0.025 && box.cx <= c.maxX + 0.025,
+          );
+          if (!matchedCorr) continue;
+          ownerPid = matchedCorr.personIndex;
+          ownerCx = matchedCorr.cx;
+          ownerCorr = matchedCorr;
+        } else if (corridors.length === 1) {
+          ownerPid = corridors[0].personIndex;
+          ownerCx = corridors[0].cx;
+          ownerCorr = corridors[0];
+        } else if (opts.maxPeople > 0 && opts.maxPeople !== 1) {
+          ownerPid = box.cx < 0.5 ? 0 : Math.min(opts.maxPeople - 1, 0);
+        }
+
+        const preferSide: 'Left' | 'Right' = box.cx < ownerCx ? 'Left' : 'Right';
+        const altSide: 'Left' | 'Right' = preferSide === 'Left' ? 'Right' : 'Left';
+        let slotSide: 'Left' | 'Right' = preferSide;
+        let key = `p${ownerPid}-${slotSide}`;
+        if (activeHandIds.has(key) || usedScreenSlots.has(key)) {
+          if (!isMultiScene && Math.abs(box.cx - ownerCx) <= 0.12) {
+            const altKey = `p${ownerPid}-${altSide}`;
+            if (!activeHandIds.has(altKey) && !usedScreenSlots.has(altKey)) {
+              slotSide = altSide;
+              key = altKey;
+            } else {
+              continue;
+            }
+          } else {
+            continue;
+          }
+        }
+
+        const rawAnchor = clampToVisibleEdge(computeOnnxBoxAnchor(box));
+        const boxCenter = { x: box.cx, y: box.cy };
+        const inFace = isPointInFaceExclusionZone(rawAnchor, undefined, frameFaceRegions, box);
+        if (
+          !canPassFaceGate({
+            inFace,
+            everLockedOutsideFace: false,
+            handSpeed: 0,
+            hasArmLink: false,
+            dwellInFaceMs: dtMs,
+          })
+        ) {
+          this.faceRejectedCount += 1;
+          continue;
+        }
+
+        const boxMotion = this.motion.getRegionMotionEnergy(boxCenter, 0.08, 0.12);
+        const nearBody = isNearBodyOrTorso(boxCenter, ownerCorr);
+        const isFastBlur = boxMotion >= 0.16;
+
+        if (!hasPersonContext) {
+          const allowed = shouldAllowOnnxBoxWithoutPerson({
+            isLockedTrack: false,
+            hasActiveMediaPipeHand: hands.length > 0,
+            boxScore: box.score,
+            motionEnergy: boxMotion,
+            boxCy: box.cy,
+            hasOnnxPerson: onnxRes.hasPerson,
+          });
+          if (!allowed) continue;
+        }
+
+        // 静态背景杂物驻留抑制（挂壁塑料袋/椅背/挂件）
+        if (
+          this.clutterSuppressor.observeAndCheck(
+            boxCenter,
+            dtMs,
+            nowMs,
+            boxMotion,
+            nearBody && box.cy >= 0.28,
+            false,
+          )
+        ) {
+          this.clutterRejectedCount += 1;
+          continue;
+        }
+
+        // 远离人体躯干且静止的高分框（如画面右上角挂着的白塑料袋）直接拒识
+        if (hasPersonContext && !nearBody && boxMotion < 0.12) {
+          this.clutterRejectedCount += 1;
+          continue;
+        }
+
+        // 2×2 全协方差马氏距离肤色校验
+        const skin = this.skinModel.evaluateRegion(colorGrid, box, nowMs);
+        if (skin.calibrated) {
+          const minSkinRatio = isFastBlur ? 0.08 : 0.16;
+          const blockAchromatic =
+            !isFastBlur && skin.skinRatio < 0.24 && skin.achromaticRatio > 0.55;
+          if (skin.skinRatio < minSkinRatio || blockAchromatic) {
+            this.skinRejectedCount += 1;
+            continue;
+          }
+        }
+
+        const existing = this.prevHands.get(key);
+        const isNew = !existing || nowMs - existing.lastSeenMs > 460;
+        const rawAngle = getEstAngle(rawAnchor, ownerCorr, slotSide);
+        const prev = this.getOrCreateRecord(
+          key,
+          ownerPid,
+          slotSide,
+          rawAnchor,
+          rawAnchor,
+          rawAngle,
+          opts.mappingMode,
+          yearIsLeft,
+          nowMs,
+        );
+        prev.seenStreak = isNew ? 1 : Math.min(20, prev.seenStreak + 1);
+        prev.faceDwellMs = 0;
+        prev.lastBox = { x1: box.x1, y1: box.y1, x2: box.x2, y2: box.y2 };
+        prev.lastSource = 'onnx';
+        if (isNew) {
+          prev.everLockedOutsideFace = false;
+          prev.kalman.reset(rawAnchor.x, rawAnchor.y, 0, 0);
+          prev.vx = 0;
+          prev.vy = 0;
+        } else {
+          prev.everLockedOutsideFace = !inFace && prev.seenStreak >= 2;
+          prev.kalman.predict(dtSec, true);
+          const kf = prev.kalman.update(rawAnchor.x, rawAnchor.y, 0.72);
+          prev.anchor = { x: kf.x, y: kf.y };
+          prev.wrist = prev.anchor;
+          prev.vx = kf.vx;
+          prev.vy = kf.vy;
+        }
+        prev.anchor = isNew ? rawAnchor : prev.anchor;
+        prev.wrist = prev.anchor;
+        prev.angle = prev.angleFilter.filter(rawAngle, nowMs);
+        prev.lastSeenMs = nowMs;
+        prev.raised = true;
+        prev.label = sideToLabel(slotSide, opts.mappingMode, yearIsLeft);
+        prev.slotSide = slotSide;
+        prev.personIndex = ownerPid;
+        if (boxMotion >= 0.14) prev.lastMotionHitMs = nowMs;
+
+        if (lumaGrid && !inFace) {
+          this.patchTracker.updateTemplate(
+            key,
+            prev.anchor,
+            lumaGrid.curr,
+            lumaGrid.width,
+            lumaGrid.height,
+            nowMs,
+          );
+        }
+
+        activeHandIds.add(key);
+        usedScreenSlots.add(key);
+        // 新轨迹连续 3 帧确认才弹出 6/7（单人高分 >= 0.56 允许 2 帧快出），大幅压制 06/05 短命幽灵闪现
+        const minBirthStreak = !isMultiScene && box.score >= 0.56 ? 2 : 3;
+        if (prev.seenStreak < minBirthStreak) continue;
+
+        this.onnxHandHits += 1;
+        hands.push({
+          id: key,
+          personIndex: ownerPid,
+          anatomicalSide: slotSide,
+          label: prev.label,
+          anchor: prev.anchor,
+          wrist: prev.wrist,
+          angle: prev.angle,
+          raised: true,
+          confidence: Math.max(0.6, box.score),
+          vx: prev.vx,
+          vy: prev.vy,
+          timestamp: nowMs,
+        });
+      }
+    }
+
+    // 6) 帧间 60Hz ZNCC 局部光流补帧 + 短时卡尔曼惯性接力（未拿到新 ONNX 推理或本帧短暂漏检的轨迹）
+    const seenLabelsNow = new Set<HandLabel>();
+    for (const h of hands) seenLabelsNow.add(h.label);
+    const singleLock = opts.maxPeople === 1 || corridors.length === 1;
+
+    for (const [k, rec] of this.prevHands.entries()) {
+      if (activeHandIds.has(k)) continue;
+      let covered = false;
+      for (let i = 0; i < hands.length; i++) {
+        if (pointDist(hands[i].anchor, rec.anchor) < 0.07) {
+          covered = true;
+          break;
+        }
+      }
+      if (covered) continue;
+
+      const ageMs = nowMs - rec.lastSeenMs;
+      const isNearEdge =
+        rec.anchor.x < 0.13 || rec.anchor.x > 0.87 || rec.anchor.y < 0.14 || rec.anchor.y > 0.84;
+      const isExitingBottom = rec.anchor.y > 0.78 && rec.vy > 0.35;
+      const recSpeed = Math.hypot(rec.vx, rec.vy);
+      const hasRecentFlow = nowMs - rec.lastFlowHitMs <= 160;
+      const hasRecentMotion =
+        !isMultiScene && nowMs - rec.lastMotionHitMs <= 160 && recSpeed >= 0.65;
+      const maxCoastMs = isExitingBottom
+        ? 110
+        : hasRecentFlow || hasRecentMotion
+          ? 340
+          : isNearEdge
+            ? 260
+            : 200;
+
+        // 仅允许高置信且已连续稳定 >= 3 帧（或单人 >= 2 帧）的轨迹短时滑行，消除闪现幽灵
+        const canCoast =
+          ageMs <= maxCoastMs &&
+          rec.raised &&
+          rec.seenStreak >= (isMultiScene ? 3 : 2);
+        if (canCoast) {
+        const lbl = sideToLabel(rec.slotSide, opts.mappingMode, yearIsLeft);
+        if (singleLock && seenLabelsNow.has(lbl)) continue;
+
+        const corr = corridorById.get(rec.personIndex);
+        if (isMultiScene && !corr) continue;
+
+        const dtStep = Math.min(0.05, Math.max(0.008, dtSec));
+        const pred = rec.kalman.isInitialized()
+          ? rec.kalman.predict(dtStep, true)
+          : { ...predictPointWithDamping(rec.anchor, rec.vx, rec.vy, dtStep, 9, true), vx: rec.vx * 0.9, vy: rec.vy * 0.9 };
+
+        let predAnchor: Point2D = {
+          x: Math.max(-0.06, Math.min(1.06, pred.x)),
+          y: Math.max(-0.05, Math.min(1.05, pred.y)),
+        };
+
+        const ownerCx = corr?.cx ?? 0.5;
+        const isLeftSlot = rec.slotSide === 'Left';
+        const minX =
+          isMultiScene && corr
+            ? isLeftSlot
+              ? corr.minX
+              : Math.max(corr.minX, corr.cx - 0.03)
+            : isLeftSlot
+              ? -0.06
+              : Math.max(-0.06, ownerCx - 0.04);
+        const maxX =
+          isMultiScene && corr
+            ? isLeftSlot
+              ? Math.min(corr.maxX, corr.cx + 0.03)
+              : corr.maxX
+            : isLeftSlot
+              ? Math.min(1.06, ownerCx + 0.04)
+              : 1.06;
+        predAnchor.x = Math.max(minX, Math.min(maxX, predAnchor.x));
+
+        const coastInFace = isPointInFaceExclusionZone(predAnchor, undefined, frameFaceRegions);
+        if (coastInFace) {
+          rec.faceDwellMs += dtMs;
+          if (!rec.everLockedOutsideFace || rec.faceDwellMs > 140) {
+            this.faceRejectedCount += 1;
+            continue;
+          }
+        }
+
+        let usedFlow = false;
+        if (lumaGrid && !coastInFace) {
+          const searchRx = isMultiScene ? 0.07 : 0.11;
+          const searchRy = 0.18;
+          const flow = this.patchTracker.track(
+            k,
+            lumaGrid.curr,
+            lumaGrid.width,
+            lumaGrid.height,
+            predAnchor,
+            searchRx,
+            searchRy,
+            Math.max(0, minX),
+            Math.min(1, maxX),
+          );
+          if (flow && flow.corr >= 0.5 && !isPointInFaceExclusionZone(flow.point, undefined, frameFaceRegions)) {
+            const kfF = rec.kalman.update(flow.point.x, flow.point.y, 1.3);
+            predAnchor = {
+              x: Math.max(minX, Math.min(maxX, kfF.x)),
+              y: Math.max(-0.05, Math.min(1.05, kfF.y)),
+            };
+            rec.vx = kfF.vx;
+            rec.vy = kfF.vy;
+            rec.lastFlowHitMs = nowMs;
+            this.opticalFlowHits += 1;
+            usedFlow = true;
+          }
+        }
+
+        // 高速模糊时若光流纹理失锁，回退前缘帧差质心（严禁落入脸区）
+        if (!usedFlow && recSpeed >= 0.65) {
+          const roiRx = isMultiScene ? 0.08 : 0.13;
+          const rawMc = this.motion.findMotionCentroid(
+            predAnchor,
+            roiRx,
+            0.26,
+            Math.max(0, minX),
+            Math.min(1, maxX),
+            Math.abs(rec.vx) <= 0.55,
+            rec.vy,
+          );
+          if (rawMc && rawMc.energy > 0.14 && !isPointInFaceExclusionZone(rawMc.point, undefined, frameFaceRegions)) {
+            const kfM = rec.kalman.update(rawMc.point.x, rawMc.point.y, 1.7);
+            predAnchor = {
+              x: Math.max(minX, Math.min(maxX, kfM.x)),
+              y: Math.max(-0.05, Math.min(1.05, kfM.y)),
+            };
+            rec.vx = kfM.vx;
+            rec.vy = kfM.vy;
+            rec.lastMotionHitMs = nowMs;
+          }
+        }
+
+        const decay = Math.max(0.28, 1 - ageMs / maxCoastMs);
+        rec.anchor = predAnchor;
+        rec.wrist = predAnchor;
+        seenLabelsNow.add(lbl);
+
+        hands.push({
+          id: k,
+          personIndex: rec.personIndex,
+          anatomicalSide: rec.slotSide,
+          label: lbl,
+          anchor: predAnchor,
+          wrist: predAnchor,
+          angle: rec.angle,
+          raised: true,
+          confidence: usedFlow ? 0.72 : 0.42 * decay,
+          vx: rec.vx,
+          vy: rec.vy,
+          timestamp: nowMs,
+        });
+      } else if (ageMs > 700) {
+        this.prevHands.delete(k);
+        this.patchTracker.remove(k);
+      }
+    }
+
+    const enforceSinglePair = opts.maxPeople === 1 || (corridors.length === 1 && hands.length <= 3);
+    const finalHands = dedupeHandsSpatial(hands, enforceSinglePair ? 0.12 : 0.085, enforceSinglePair);
+
+    const uniqueHandPeople = new Set<number>();
+    for (const h of finalHands) uniqueHandPeople.add(h.personIndex);
+    const effectivePeople = Math.max(corridors.length, uniqueHandPeople.size);
+
+    this.statusText =
+      effectivePeople > 0
+        ? `识别中 · ${effectivePeople} 人 · ${finalHands.length} 只手`
+        : finalHands.length > 0
+          ? `识别中 · ${finalHands.length} 只手`
+          : '请入镜并举起你的双手';
+
+    const frame: TrackingFrame = {
+      source: 'camera',
+      persons,
+      hands: finalHands,
+      timestamp: nowMs,
+      fps: this.smoothFps,
+      status: this.statusText,
+      framing: activeFraming,
+    };
+    this.lastFrame = frame;
+    return frame;
+  }
+
   private getOrCreateRecord(
     id: string,
     personIndex: number,
@@ -2413,6 +3221,7 @@ export class VisionTracker {
         vy: 0,
         lastSeenMs: nowMs,
         lastMotionHitMs: 0,
+        lastFlowHitMs: 0,
         seenStreak: 0,
         outlierStreak: 0,
         everLockedOutsideFace: false,
