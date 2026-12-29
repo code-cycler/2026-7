@@ -62,6 +62,8 @@ export interface RenderInput {
   bannerAlpha: number;
   t: Translations;
   lowFx?: boolean;
+  /** 视频缩放留白比例（预览默认 0.86，高清导出可设 0.94 让源画面更饱满） */
+  videoPadScale?: number;
 }
 
 export interface VideoRect {
@@ -117,6 +119,11 @@ export class SceneRenderer {
   private yearFlipProgress = 0;
   private rgbaCache = new Map<string, string>();
 
+  /** 切换视频或重置追踪时清空残留贴纸状态 */
+  resetStickers(): void {
+    this.stickers.clear();
+  }
+
   private ensureGrainCanvas(): HTMLCanvasElement {
     if (this.grainCanvas) return this.grainCanvas;
     const c = document.createElement('canvas');
@@ -159,6 +166,7 @@ export class SceneRenderer {
       bannerAlpha,
       t,
       lowFx = false,
+      videoPadScale = 0.86,
     } = input;
 
     const timeSec = nowMs / 1000;
@@ -173,7 +181,7 @@ export class SceneRenderer {
     const hasVideo =
       frame.source !== 'demo' && Boolean(video && video.readyState >= 2 && video.videoWidth > 0);
     const vRect: VideoRect = hasVideo && video
-      ? computeVideoRect(width, height, video.videoWidth, video.videoHeight)
+      ? computeVideoRect(width, height, video.videoWidth, video.videoHeight, videoPadScale)
       : { dx: 0, dy: 0, dw: width, dh: height };
 
     ctx.save();
@@ -313,6 +321,8 @@ export class SceneRenderer {
         ctx.translate(width, 0);
         ctx.scale(-1, 1);
       }
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(video, dx, dy, dw, dh);
       ctx.restore();
 
@@ -655,8 +665,16 @@ export class SceneRenderer {
     const activeIds = new Set<string>();
     // 速度自适应跟手系数（上下优先）：
     // X 轴稳如磐石抑制左右乱飘；Y 轴极速吸附跟住上下挥舞
+    const uniquePersonIds = new Set<number>();
+    for (const p of frame.persons) uniquePersonIds.add(p.personIndex);
+    for (const h of frame.hands) uniquePersonIds.add(h.personIndex);
+    const peopleCount = Math.max(1, uniquePersonIds.size);
+
     const xSmoothRate = 1 - Math.exp(-16 * dt);
-    const baseYRate = 42 + Math.min(38, intensity * 38);
+    const baseYRate =
+      peopleCount === 1
+        ? 62 + Math.min(55, intensity * 55)
+        : 48 + Math.min(40, intensity * 40);
     const ySmoothRate = 1 - Math.exp(-baseYRate * dt);
     const angleSmoothRate = 1 - Math.exp(-26 * dt);
     const scaleSmoothRate = 1 - Math.exp(-26 * dt);
@@ -693,7 +711,7 @@ export class SceneRenderer {
           x: tx,
           y: ty,
           angle: targetAngle,
-          scale: h.raised ? 0.52 : 0,
+          scale: h.raised ? 0.72 : 0,
           alpha: h.raised ? 0.9 : 0,
           lastSeenMs: nowMs,
           label: h.label,
@@ -727,8 +745,7 @@ export class SceneRenderer {
 
       if (st.alpha <= 0.03 || st.scale <= 0.05) continue;
 
-      // 多人自动微缩贴纸：同时参考人数与手数（即使 Pose 少认了人但 Hand 认出 6 只手，也自动按 3 人精致排版！）
-      const peopleCount = Math.max(1, frame.persons.length, Math.ceil(frame.hands.length / 2));
+      // 多人自动微缩贴纸：按去重后的 personIndex 数量稳定排版，避免人数抖动造成贴纸骤缩
       const crowdScale = peopleCount >= 3 ? 0.58 : peopleCount === 2 ? 0.76 : 1.0;
       const refSpan = Math.min(vRect.dw, vRect.dh);
       const baseDigitSize = refSpan * 0.26 * settings.stickerScale * crowdScale;

@@ -11,7 +11,13 @@ import { SceneRenderer, computeVideoRect } from './render/renderer.ts';
 import { COLOR_THEMES, FILTER_PRESETS, FONT_PRESETS, getFontById, resolvePalette } from './themes.ts';
 import type { AppSettings, NewYearPhase, TrackingFrame } from './types.ts';
 import { SoundEngine } from './utils/audio.ts';
-import { CanvasRecorder, captureCanvasPhoto } from './utils/recorder.ts';
+import {
+  CanvasRecorder,
+  captureCanvasPhoto,
+  computeExportCanvasSize,
+  interpolateTrackingFrames,
+  type CachedTrackSample,
+} from './utils/recorder.ts';
 import { computeClockSnapshot, type SimulationState } from './utils/time.ts';
 import { WaveDetector } from './utils/waveDetector.ts';
 import { DemoTracker } from './vision/demoTracker.ts';
@@ -326,6 +332,11 @@ class SixSevenApp {
   private deferredInstallPrompt: (Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> }) | null = null;
   private resolvedMobileUrl = '';
   private exportingVideo = false;
+  private exportPhase: 'idle' | 'analyzing' | 'recording' = 'idle';
+  private exportAbortToken = 0;
+  private exportMediaAudioCtx: AudioContext | null = null;
+  private exportMediaSource: MediaElementAudioSourceNode | null = null;
+  private exportAudioDest: MediaStreamAudioDestinationNode | null = null;
   // 性能监控与 DOM 节流状态
   private autoLowFx = false;
   private perfSampleCount = 0;
@@ -333,6 +344,22 @@ class SixSevenApp {
   private smoothRenderFps = 60;
   private lastStatusText = '';
   private lastFpsUpdateMs = 0;
+  // 只读诊断遥测（供自动化回归实测，无 UI 侵入）
+  private dbgFrames = 0;
+  private dbgFramesWithHands = 0;
+  private dbgFramesWith2PlusHands = 0;
+  private dbgFramesWith6Hands = 0;
+  private dbgSinglePersonOver2Frames = 0;
+  private dbgCrossPersonOrderViolations = 0;
+  private dbgSameLabelPerPersonViolations = 0;
+  private dbgIdChurnCount = 0;
+  private dbgLastSingleHandIds = '';
+  private dbgLastSinglePersonId: number | null = null;
+  private dbgMaxPeople = 0;
+  private dbgMaxHands = 0;
+  private dbgLastStatus = '';
+  private dbgLastFraming = '';
+  private dbgLastExport: Record<string, unknown> | null = null;
   private cachedPalette = resolvePalette(
     DEFAULT_SETTINGS.themeId,
     DEFAULT_SETTINGS.useCustomColors,
@@ -385,6 +412,7 @@ class SixSevenApp {
     this.syncUiFromSettings();
     this.applyPerfBudget();
     this.registerServiceWorker();
+    this.installDebugHook();
 
     // Web 字体加载完成后刷新 67 雪花离屏精灵缓存，保证艺术字锐利
     if (document.fonts && document.fonts.ready) {
@@ -755,10 +783,17 @@ class SixSevenApp {
         btn.textContent = this.t.dockRecord;
         this.showToast(this.t.toastRecSaved);
       } else {
-        const started = this.recorder.start(this.canvas, () => {
-          btn.classList.remove('recording');
-          btn.textContent = this.t.dockRecord;
-        });
+        const autoSize = computeExportCanvasSize(this.canvas.width, this.canvas.height);
+        const started = this.recorder.start(
+          this.canvas,
+          () => {
+            btn.classList.remove('recording');
+            btn.textContent = this.t.dockRecord;
+          },
+          null,
+          '67-2027-hd',
+          { fps: 60, videoBitsPerSecond: autoSize.videoBitsPerSecond },
+        );
         if (started) {
           btn.classList.add('recording');
           btn.textContent = this.t.dockStopRecord;
@@ -1051,6 +1086,9 @@ class SixSevenApp {
 
       this.mode = 'camera';
       this.autoLowFx = false;
+      this.vision.resetTrackingState();
+      this.renderer.resetStickers();
+      this.resetDebugStats();
       this.applyPerfBudget();
       this.handleResize();
       this.startOverlay.classList.add('hidden');
@@ -1101,6 +1139,9 @@ class SixSevenApp {
       this.settings.mirror = false;
 
       this.mode = 'video';
+      this.vision.resetTrackingState();
+      this.renderer.resetStickers();
+      this.resetDebugStats();
       this.applyPerfBudget();
       this.handleResize();
       this.startOverlay.classList.add('hidden');
@@ -1226,6 +1267,116 @@ class SixSevenApp {
     backdrop?.classList.add('open');
   }
 
+  private seekVideoTo(video: HTMLVideoElement, targetTimeSec: number): Promise<void> {
+    const safeTime = Math.max(0, Math.min(Math.max(0, (video.duration || 0) - 0.01), targetTimeSec));
+    if (Math.abs(video.currentTime - safeTime) < 0.008 && video.readyState >= 2) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        video.removeEventListener('seeked', onSeeked);
+        resolve();
+      };
+      const onSeeked = () => {
+        requestAnimationFrame(() => done());
+      };
+      const timer = window.setTimeout(done, 450);
+      video.addEventListener('seeked', onSeeked, { once: true });
+      try {
+        video.currentTime = safeTime;
+      } catch {
+        done();
+      }
+    });
+  }
+
+  private getOrCreateVideoAudioTracks(): MediaStreamTrack[] {
+    // 优先使用原生 video.captureStream() 获取音轨（无侵入）
+    try {
+      const vWithCapture = this.video as HTMLVideoElement & {
+        captureStream?: () => MediaStream;
+        mozCaptureStream?: () => MediaStream;
+      };
+      const vStream = vWithCapture.captureStream?.() ?? vWithCapture.mozCaptureStream?.();
+      const tracks = vStream?.getAudioTracks() ?? [];
+      if (tracks.length > 0) return tracks;
+    } catch {
+      // 忽略并走 Web Audio 兜底
+    }
+
+    // 兜底：通过复用的 Web Audio 节点捕获原视频高保真音频
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return [];
+      if (!this.exportMediaAudioCtx) {
+        this.exportMediaAudioCtx = new AudioCtx();
+      }
+      if (this.exportMediaAudioCtx.state === 'suspended') {
+        void this.exportMediaAudioCtx.resume().catch(() => {});
+      }
+      if (!this.exportMediaSource) {
+        this.exportMediaSource = this.exportMediaAudioCtx.createMediaElementSource(this.video);
+        this.exportAudioDest = this.exportMediaAudioCtx.createMediaStreamDestination();
+        this.exportMediaSource.connect(this.exportAudioDest);
+        this.exportMediaSource.connect(this.exportMediaAudioCtx.destination);
+      }
+      return this.exportAudioDest?.stream.getAudioTracks() ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  private cloneTrackingFrame(frame: TrackingFrame): TrackingFrame {
+    return {
+      source: frame.source,
+      timestamp: frame.timestamp,
+      fps: frame.fps,
+      status: frame.status,
+      framing: frame.framing,
+      persons: frame.persons.map((p) => ({
+        ...p,
+        landmarks: p.landmarks.map((pt) => ({ x: pt.x, y: pt.y })),
+        nose: p.nose ? { ...p.nose } : undefined,
+        leftWrist: p.leftWrist ? { ...p.leftWrist } : undefined,
+        rightWrist: p.rightWrist ? { ...p.rightWrist } : undefined,
+        leftShoulder: p.leftShoulder ? { ...p.leftShoulder } : undefined,
+        rightShoulder: p.rightShoulder ? { ...p.rightShoulder } : undefined,
+        leftElbow: p.leftElbow ? { ...p.leftElbow } : undefined,
+        rightElbow: p.rightElbow ? { ...p.rightElbow } : undefined,
+      })),
+      hands: frame.hands.map((h) => ({
+        ...h,
+        anchor: { x: h.anchor.x, y: h.anchor.y },
+        wrist: { x: h.wrist.x, y: h.wrist.y },
+        landmarks: h.landmarks ? h.landmarks.map((pt) => ({ x: pt.x, y: pt.y })) : undefined,
+      })),
+    };
+  }
+
+  private restoreAfterExport(exportBtn: HTMLElement | null, prevMuted: boolean, prevTime: number): void {
+    this.exportingVideo = false;
+    this.exportPhase = 'idle';
+    this.video.loop = true;
+    this.video.muted = prevMuted;
+    try {
+      this.video.currentTime = prevTime;
+    } catch {
+      // 忽略恢复 seek 失败
+    }
+    if (exportBtn) {
+      exportBtn.classList.remove('recording');
+      exportBtn.textContent = this.t.videoExportBtn;
+    }
+    this.stage.dataset.debugReport = JSON.stringify(this.buildDebugReport());
+    void this.video.play().catch(() => {});
+  }
+
   private toggleExportImportedVideo(): void {
     if (this.mode !== 'video') return;
     if (!CanvasRecorder.isSupported()) {
@@ -1234,46 +1385,268 @@ class SixSevenApp {
     }
 
     const exportBtn = document.getElementById('btn-video-export');
-    if (this.exportingVideo && this.recorder.isRecording()) {
-      this.recorder.stop();
-      this.exportingVideo = false;
-      this.video.loop = true;
-      if (exportBtn) {
-        exportBtn.classList.remove('recording');
-        exportBtn.textContent = this.t.videoExportBtn;
-      }
-      this.showToast(this.t.videoExportDoneToast);
-      return;
-    }
-
-    // 从头播放一遍（保留原视频声音）并自动导出特效成片
-    this.exportingVideo = true;
-    this.video.loop = false;
-    this.video.currentTime = 0;
-    const ok = this.recorder.start(
-      this.canvas,
-      () => {
+    if (this.exportPhase !== 'idle') {
+      // 取消正在进行的分析或停止录制
+      this.exportAbortToken += 1;
+      if (this.recorder.isRecording()) {
+        this.recorder.stop();
+      } else {
         this.exportingVideo = false;
+        this.exportPhase = 'idle';
         this.video.loop = true;
         if (exportBtn) {
           exportBtn.classList.remove('recording');
           exportBtn.textContent = this.t.videoExportBtn;
         }
-      },
-      this.video,
-      '67-2027-export',
-    );
-    if (ok) {
-      void this.video.play().catch(() => {});
-      if (exportBtn) {
-        exportBtn.classList.add('recording');
-        exportBtn.textContent = `${this.t.videoExportingPrefix} 0%`;
+        void this.video.play().catch(() => {});
       }
-      this.showToast(this.t.videoExportStartedToast);
-    } else {
-      this.exportingVideo = false;
-      this.video.loop = true;
+      this.showToast(this.t.videoExportDoneToast);
+      return;
     }
+
+    void this.runTwoPassVideoExport(exportBtn);
+  }
+
+  private async runTwoPassVideoExport(exportBtn: HTMLElement | null): Promise<void> {
+    const token = ++this.exportAbortToken;
+    const duration = this.video.duration;
+    if (!Number.isFinite(duration) || duration <= 0.1) {
+      this.showToast(this.t.videoLoadFailToast);
+      return;
+    }
+
+    const prevMuted = this.video.muted;
+    const prevTime = this.video.currentTime;
+    const yearIsLeft =
+      this.settings.yearPlacement !== 'right' && this.settings.yearPlacement !== 'right-mid';
+
+    this.exportingVideo = true;
+    this.exportPhase = 'analyzing';
+    this.video.pause();
+    this.video.loop = false;
+    if (exportBtn) {
+      exportBtn.classList.add('recording');
+      exportBtn.textContent = `${this.t.videoExportAnalyzingPrefix} 0%`;
+    }
+    this.showToast(this.t.videoExportStartedToast);
+
+    // ===== Pass 1：离线逐帧全精度预推理（完全消除实时 AI 算力抢占掉帧！）=====
+    const stepSec = 1 / 30;
+    const maxSteps = Math.min(3600, Math.ceil(duration / stepSec) + 1);
+    const cachedFrames: CachedTrackSample[] = [];
+    const baseWallMs = performance.now();
+
+    this.vision.resetTrackingState();
+    const previewW = window.innerWidth;
+    const previewH = window.innerHeight;
+    const palette = this.cachedPalette;
+    const font = this.cachedFont;
+
+    for (let i = 0; i < maxSteps; i++) {
+      if (token !== this.exportAbortToken) {
+        this.restoreAfterExport(exportBtn, prevMuted, prevTime);
+        return;
+      }
+      const tSec = Math.min(duration, i * stepSec);
+      await this.seekVideoTo(this.video, tSec);
+      if (token !== this.exportAbortToken) {
+        this.restoreAfterExport(exportBtn, prevMuted, prevTime);
+        return;
+      }
+      const virtMs = baseWallMs + Math.round(tSec * 1000);
+      const tracked = this.vision.detect(this.video, virtMs, {
+        maxPeople: this.settings.maxPeople,
+        mirror: this.settings.mirror,
+        mappingMode: this.settings.mappingMode,
+        yearIsLeft,
+        framingMode: this.settings.framingMode,
+        priority: 'quality',
+        forceInfer: true,
+        forcedDtSec: stepSec,
+      });
+      cachedFrames.push({ timeSec: tSec, frame: this.cloneTrackingFrame(tracked) });
+
+      // 刷新分析进度与预览画面
+      if (i % 2 === 0 || i === maxSteps - 1) {
+        const pct = Math.min(50, Math.round(((i + 1) / maxSteps) * 50));
+        if (exportBtn) {
+          exportBtn.textContent = `${this.t.videoExportAnalyzingPrefix} ${pct}%`;
+        }
+        const clockSnap = computeClockSnapshot(Date.now(), this.sim);
+        this.renderer.render({
+          ctx: this.ctx,
+          width: previewW,
+          height: previewH,
+          video: this.video,
+          frame: tracked,
+          wave: this.waveDetector.update([], virtMs, clockSnap.phase === 'celebration'),
+          clock: clockSnap,
+          settings: this.settings,
+          palette,
+          font,
+          particles: this.particles,
+          nowMs: virtMs,
+          dt: stepSec,
+          flashAlpha: 0,
+          shakeAmount: 0,
+          beatPulse: 0,
+          bannerAlpha: 0,
+          t: this.t,
+          lowFx: false,
+          videoPadScale: 0.94,
+        });
+      }
+      if (tSec >= duration - 0.005) break;
+    }
+
+    if (token !== this.exportAbortToken || cachedFrames.length === 0) {
+      this.restoreAfterExport(exportBtn, prevMuted, prevTime);
+      return;
+    }
+
+    // ===== Pass 2：零 AI 负担 60 FPS 原生分辨率满帧高清录制 =====
+    this.exportPhase = 'recording';
+    const { width: expW, height: expH, videoBitsPerSecond } = computeExportCanvasSize(
+      this.video.videoWidth,
+      this.video.videoHeight,
+    );
+    const exportCanvas = document.createElement('canvas');
+    exportCanvas.width = expW;
+    exportCanvas.height = expH;
+    const exportCtx = exportCanvas.getContext('2d', { alpha: false });
+    if (!exportCtx) {
+      this.restoreAfterExport(exportBtn, prevMuted, prevTime);
+      return;
+    }
+
+    const expRenderer = new SceneRenderer();
+    const expParticles = new ParticleSystem();
+    const expWaveDetector = new WaveDetector();
+    expParticles.setBudget(240, 280);
+
+    let renderedFrames = 0;
+    const recStartWallMs = performance.now();
+    const audioTracks = this.getOrCreateVideoAudioTracks();
+    const padScale = 0.94;
+    const expVRect = computeVideoRect(expW, expH, this.video.videoWidth, this.video.videoHeight, padScale);
+
+    const onStopped = (_url: string, _ext: string, info: {
+      mimeType: string;
+      ext: string;
+      sizeBytes: number;
+      width: number;
+      height: number;
+      videoBitsPerSecond: number;
+      fps: number;
+    }) => {
+      const elapsedSec = Math.max(0.1, (performance.now() - recStartWallMs) / 1000);
+      this.dbgLastExport = {
+        width: info.width,
+        height: info.height,
+        videoBitsPerSecond: info.videoBitsPerSecond,
+        mimeType: info.mimeType,
+        ext: info.ext,
+        sizeBytes: info.sizeBytes,
+        targetFps: info.fps,
+        analyzedFrames: cachedFrames.length,
+        renderedFrames,
+        avgExportFps: Number((renderedFrames / elapsedSec).toFixed(1)),
+      };
+      this.restoreAfterExport(exportBtn, prevMuted, prevTime);
+      this.showToast(this.t.videoExportDoneToast);
+    };
+
+    const ok = this.recorder.start(
+      exportCanvas,
+      onStopped,
+      this.video,
+      '67-2027-hd',
+      {
+        fps: 60,
+        videoBitsPerSecond,
+        audioBitsPerSecond: 192_000,
+        extraAudioTracks: audioTracks,
+      },
+    );
+    if (!ok) {
+      this.restoreAfterExport(exportBtn, prevMuted, prevTime);
+      return;
+    }
+
+    await this.seekVideoTo(this.video, 0);
+    // 先尝试保留原声播放；若自动播放策略阻拦则回退静音重试
+    try {
+      this.video.muted = false;
+      await this.video.play();
+    } catch {
+      this.video.muted = true;
+      await this.video.play().catch(() => {});
+    }
+
+    let lastRenderMs = performance.now();
+    const renderExportTick = (nowMs: number) => {
+      if (token !== this.exportAbortToken || !this.recorder.isRecording()) return;
+      const dt = Math.min(0.05, Math.max(0.004, (nowMs - lastRenderMs) / 1000));
+      lastRenderMs = nowMs;
+
+      const curTime = this.video.currentTime;
+      const frame = interpolateTrackingFrames(cachedFrames, curTime);
+      const clock = computeClockSnapshot(Date.now(), this.sim);
+      const wave = expWaveDetector.update(frame.hands, nowMs, clock.phase === 'celebration');
+
+      if (wave.emitLeft > 0) {
+        expParticles.emitSideSnow('left', wave.emitLeft, expW, expH, wave.intensity, palette, clock.phase === 'celebration');
+      }
+      if (wave.emitRight > 0) {
+        expParticles.emitSideSnow('right', wave.emitRight, expW, expH, wave.intensity, palette, clock.phase === 'celebration');
+      }
+      expParticles.updateTrails(frame.hands, expVRect, nowMs, this.settings.showTrails);
+      expParticles.step(dt, expW, expH, nowMs / 1000);
+
+      expRenderer.render({
+        ctx: exportCtx,
+        width: expW,
+        height: expH,
+        video: this.video,
+        frame,
+        wave,
+        clock,
+        settings: this.settings,
+        palette,
+        font,
+        particles: expParticles,
+        nowMs,
+        dt,
+        flashAlpha: 0,
+        shakeAmount: 0,
+        beatPulse: 0,
+        bannerAlpha: clock.phase === 'celebration' ? 0.9 : 0,
+        t: this.t,
+        lowFx: false,
+        videoPadScale: padScale,
+      });
+
+      // 将高清导出画面等比同步回预览画布，让用户实时看到丝滑成片
+      this.ctx.save();
+      this.ctx.fillStyle = '#06060b';
+      this.ctx.fillRect(0, 0, previewW, previewH);
+      const fit = computeVideoRect(previewW, previewH, expW, expH, 0.96);
+      this.ctx.drawImage(exportCanvas, fit.dx, fit.dy, fit.dw, fit.dh);
+      this.ctx.restore();
+
+      renderedFrames += 1;
+      const pct = Math.min(99, 50 + Math.round((curTime / duration) * 50));
+      if (exportBtn) {
+        exportBtn.textContent = `${this.t.videoExportRecordingPrefix} ${pct}%`;
+      }
+
+      if (this.video.ended || curTime >= duration - 0.04) {
+        this.recorder.stop();
+        return;
+      }
+      requestAnimationFrame(renderExportTick);
+    };
+    requestAnimationFrame(renderExportTick);
   }
 
   private toggleHideUi(hide: boolean): void {
@@ -1436,6 +1809,10 @@ class SixSevenApp {
 
   private loop = (nowMs: number): void => {
     this.rafId = requestAnimationFrame(this.loop);
+    if (this.exportPhase !== 'idle') {
+      this.lastFrameMs = nowMs;
+      return;
+    }
     const dt = Math.min(0.05, Math.max(0.004, (nowMs - this.lastFrameMs) / 1000));
     this.lastFrameMs = nowMs;
 
@@ -1613,6 +1990,11 @@ class SixSevenApp {
       lowFx,
     });
 
+    // 诊断统计（仅在 camera / video 模式下累计）
+    if (this.mode === 'video' || this.mode === 'camera') {
+      this.recordDebugFrame(frame);
+    }
+
     // DOM 节流更新：状态文字仅在变化时写 DOM，FPS 每 250ms 刷新一次，消除每帧重排
     if (this.mode !== 'idle') {
       if (this.exportingVideo && this.video.duration > 0) {
@@ -1630,9 +2012,133 @@ class SixSevenApp {
       if (nowMs - this.lastFpsUpdateMs >= 250) {
         this.lastFpsUpdateMs = nowMs;
         this.fpsBadge.textContent = `${Math.round(this.smoothRenderFps)} FPS`;
+        if (this.mode === 'video' || this.mode === 'camera') {
+          this.stage.dataset.debugReport = JSON.stringify(this.buildDebugReport());
+        }
       }
     }
   };
+
+  private resetDebugStats(): void {
+    this.dbgFrames = 0;
+    this.dbgFramesWithHands = 0;
+    this.dbgFramesWith2PlusHands = 0;
+    this.dbgFramesWith6Hands = 0;
+    this.dbgSinglePersonOver2Frames = 0;
+    this.dbgCrossPersonOrderViolations = 0;
+    this.dbgSameLabelPerPersonViolations = 0;
+    this.dbgIdChurnCount = 0;
+    this.dbgLastSingleHandIds = '';
+    this.dbgLastSinglePersonId = null;
+    this.dbgMaxPeople = 0;
+    this.dbgMaxHands = 0;
+    this.dbgLastStatus = '';
+    this.dbgLastFraming = '';
+  }
+
+  private recordDebugFrame(frame: TrackingFrame): void {
+    if (this.mode !== 'demo' && !this.vision.isReady()) return;
+    this.dbgFrames += 1;
+    const hCount = frame.hands.length;
+    const uniquePeople = new Set<number>();
+    for (const p of frame.persons) uniquePeople.add(p.personIndex);
+    for (const h of frame.hands) uniquePeople.add(h.personIndex);
+    const pCount = uniquePeople.size;
+
+    if (pCount > this.dbgMaxPeople) this.dbgMaxPeople = pCount;
+    if (hCount > this.dbgMaxHands) this.dbgMaxHands = hCount;
+    if (hCount > 0) this.dbgFramesWithHands += 1;
+    if (hCount >= 2) this.dbgFramesWith2PlusHands += 1;
+    if (hCount >= 6) this.dbgFramesWith6Hands += 1;
+    this.dbgLastStatus = frame.status;
+    this.dbgLastFraming = frame.framing ?? '';
+
+    if (frame.persons.length <= 1) {
+      if (hCount > 2) this.dbgSinglePersonOver2Frames += 1;
+      if (hCount > 0) {
+        const sortedIds = frame.hands.map((h) => h.id).sort().join(',');
+        const curPid = frame.persons[0]?.personIndex ?? frame.hands[0]?.personIndex ?? null;
+        if (this.dbgLastSinglePersonId !== null && curPid !== null && curPid !== this.dbgLastSinglePersonId) {
+          this.dbgIdChurnCount += 1;
+        }
+        const hasUnexpectedId = frame.hands.some((h) => h.id !== `p${h.personIndex}-Left` && h.id !== `p${h.personIndex}-Right`);
+        if (hasUnexpectedId) this.dbgIdChurnCount += 1;
+        this.dbgLastSingleHandIds = sortedIds;
+        this.dbgLastSinglePersonId = curPid;
+      }
+    } else {
+      // 多人防串手检查：1) 同一人是否出现两个相同数字标签；2) 按 personIndex 聚合的水平范围是否出现交叉倒挂
+      const byPerson = new Map<number, { minX: number; maxX: number; labels: Set<string> }>();
+      for (const h of frame.hands) {
+        let entry = byPerson.get(h.personIndex);
+        if (!entry) {
+          entry = { minX: h.anchor.x, maxX: h.anchor.x, labels: new Set() };
+          byPerson.set(h.personIndex, entry);
+        }
+        if (entry.labels.has(h.label)) {
+          this.dbgSameLabelPerPersonViolations += 1;
+        }
+        entry.labels.add(h.label);
+        entry.minX = Math.min(entry.minX, h.anchor.x);
+        entry.maxX = Math.max(entry.maxX, h.anchor.x);
+      }
+      const pList = frame.persons
+        .map((p) => ({
+          id: p.personIndex,
+          cx:
+            p.leftShoulder && p.rightShoulder
+              ? (p.leftShoulder.x + p.rightShoulder.x) * 0.5
+              : p.nose?.x ?? 0.5,
+        }))
+        .sort((a, b) => a.cx - b.cx);
+      for (let i = 0; i < pList.length - 1; i++) {
+        const leftBox = byPerson.get(pList[i].id);
+        const rightBox = byPerson.get(pList[i + 1].id);
+        if (leftBox && rightBox && leftBox.maxX > rightBox.minX + 0.04) {
+          this.dbgCrossPersonOrderViolations += 1;
+        }
+      }
+    }
+  }
+
+  private buildDebugReport(): Record<string, unknown> {
+    return {
+      mode: this.mode,
+      frames: this.dbgFrames,
+      framesWithHands: this.dbgFramesWithHands,
+      framesWith2PlusHands: this.dbgFramesWith2PlusHands,
+      framesWith6Hands: this.dbgFramesWith6Hands,
+      continuityRate: this.dbgFrames > 0 ? Number((this.dbgFramesWithHands / this.dbgFrames).toFixed(3)) : 0,
+      dualHandRate: this.dbgFrames > 0 ? Number((this.dbgFramesWith2PlusHands / this.dbgFrames).toFixed(3)) : 0,
+      singlePersonOver2Frames: this.dbgSinglePersonOver2Frames,
+      crossPersonOrderViolations: this.dbgCrossPersonOrderViolations,
+      sameLabelPerPersonViolations: this.dbgSameLabelPerPersonViolations,
+      idChurnCount: this.dbgIdChurnCount,
+      lastSingleHandIds: this.dbgLastSingleHandIds,
+      avgFps: Number(this.smoothRenderFps.toFixed(1)),
+      maxPeople: this.dbgMaxPeople,
+      maxHands: this.dbgMaxHands,
+      lastStatus: this.dbgLastStatus,
+      lastFraming: this.dbgLastFraming,
+      videoTime: Number((this.video.currentTime || 0).toFixed(2)),
+      videoWidth: this.video.videoWidth,
+      videoHeight: this.video.videoHeight,
+      lastExport: this.dbgLastExport,
+    };
+  }
+
+  private installDebugHook(): void {
+    const win = window as Window & {
+      __sixSevenDebug?: {
+        reset: () => void;
+        getReport: () => Record<string, unknown>;
+      };
+    };
+    win.__sixSevenDebug = {
+      reset: () => this.resetDebugStats(),
+      getReport: () => this.buildDebugReport(),
+    };
+  }
 
   dispose(): void {
     cancelAnimationFrame(this.rafId);

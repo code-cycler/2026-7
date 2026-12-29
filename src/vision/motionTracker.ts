@@ -17,6 +17,94 @@ const GRID_W = 64;
 const GRID_H = 80;
 const TOTAL_PIXELS = GRID_W * GRID_H;
 
+/**
+ * 方向感知前缘质心计算（专治暗光 + 低快门模糊拖尾导致贴纸滞后半拍）：
+ * - 先用平方加权算基础质心 (baseYGrid) 与活跃像素统计
+ * - 当 |velocityY| > 0.35 时，位于运动前缘方向的像素给予 2.8x 权重，后方旧残影仅 0.3x
+ *   让 6/7 贴纸紧咬大幅度挥动的手掌最前缘，而不是停留在长拖尾中点！
+ */
+export function computeLeadingEdgeCentroid(
+  diff: Uint8Array,
+  gridW: number,
+  gridH: number,
+  x0: number,
+  x1: number,
+  y0: number,
+  y1: number,
+  center: Point2D,
+  verticalPriority = true,
+  velocityY = 0,
+): MotionCentroidResult | null {
+  if (x1 <= x0 || y1 <= y0) return null;
+
+  let sumW = 0;
+  let sumX = 0;
+  let sumY = 0;
+  let activePixels = 0;
+
+  for (let y = y0; y <= y1; y++) {
+    const rowOffset = y * gridW;
+    for (let x = x0; x <= x1; x++) {
+      const v = diff[rowOffset + x];
+      if (v === 0) continue;
+      const w = v * v;
+      sumW += w;
+      sumX += x * w;
+      sumY += y * w;
+      activePixels += 1;
+    }
+  }
+
+  const area = Math.max(1, (x1 - x0 + 1) * (y1 - y0 + 1));
+  const activeRatio = activePixels / area;
+  // 放宽暗光低对比度门限，保留弱光模糊手影信号
+  if (activePixels < 4 || activeRatio < 0.01 || sumW < 1400) return null;
+
+  const baseXGrid = sumX / sumW;
+  const baseYGrid = sumY / sumW;
+  let finalXGrid = baseXGrid;
+  let finalYGrid = baseYGrid;
+
+  // 方向感知前缘加权：根治低快门长拖尾滞后半拍
+  if (Math.abs(velocityY) > 0.35) {
+    const dirY = Math.sign(velocityY);
+    let edgeSumW = 0;
+    let edgeSumX = 0;
+    let edgeSumY = 0;
+    for (let y = y0; y <= y1; y++) {
+      const ahead = (y - baseYGrid) * dirY >= 0;
+      const dirMult = ahead ? 2.8 : 0.3;
+      const rowOffset = y * gridW;
+      for (let x = x0; x <= x1; x++) {
+        const v = diff[rowOffset + x];
+        if (v === 0) continue;
+        const w = v * v * dirMult;
+        edgeSumW += w;
+        edgeSumX += x * w;
+        edgeSumY += y * w;
+      }
+    }
+    if (edgeSumW > 0) {
+      finalXGrid = edgeSumX / edgeSumW;
+      finalYGrid = edgeSumY / edgeSumW;
+    }
+  }
+
+  const rawNx = finalXGrid / gridW;
+  const rawNy = finalYGrid / gridH;
+  // 上下优先约束：水平方向仅跟随 28% 的质心偏移，纵向 100% 紧咬上下挥舞！
+  const nx = verticalPriority ? center.x + (rawNx - center.x) * 0.28 : rawNx;
+  const energy = Math.min(1, activeRatio / 0.18);
+
+  return {
+    point: {
+      x: Math.max(0.0, Math.min(1.0, nx)),
+      y: Math.max(0.0, Math.min(1.0, rawNy)),
+    },
+    energy,
+  };
+}
+
 export class MotionTracker {
   private canvas: HTMLCanvasElement | null = null;
   private ctx: CanvasRenderingContext2D | null = null;
@@ -89,8 +177,8 @@ export class MotionTracker {
     if (this.hasPrev) {
       const diff = this.diffMap;
       let activeCount = 0;
-      // 低光照下适度放宽差分阈值，保留弱对比暗部运动信号
-      const diffThresh = this.avgLuma < 90 ? 12 : 16;
+  // 暗光低快门下进一步放宽差分阈值，保留弱对比暗部模糊运动信号
+  const diffThresh = this.avgLuma < 72 ? 8 : this.avgLuma < 110 ? 11 : 15;
       for (let i = 0; i < TOTAL_PIXELS; i++) {
         const d = Math.abs(curr[i] - prev[i]);
         if (d > diffThresh) {
@@ -125,52 +213,26 @@ export class MotionTracker {
     minX = 0,
     maxX = 1,
     verticalPriority = true,
+    velocityY = 0,
   ): MotionCentroidResult | null {
     if (!this.ready) return null;
 
     const x0 = Math.max(Math.floor(minX * GRID_W), Math.floor((center.x - radiusX) * GRID_W));
-    const x1 = Math.min(Math.ceil(maxX * GRID_W), Math.ceil((center.x + radiusX) * GRID_W));
+    const x1 = Math.min(Math.ceil(maxX * GRID_W) - 1, Math.ceil((center.x + radiusX) * GRID_W));
     const y0 = Math.max(0, Math.floor((center.y - radiusY) * GRID_H));
     const y1 = Math.min(GRID_H - 1, Math.ceil((center.y + radiusY) * GRID_H));
-    if (x1 <= x0 || y1 <= y0) return null;
-
-    let sumW = 0;
-    let sumX = 0;
-    let sumY = 0;
-    let activePixels = 0;
-    const diff = this.diffMap;
-
-    for (let y = y0; y <= y1; y++) {
-      const rowOffset = y * GRID_W;
-      for (let x = x0; x <= x1; x++) {
-        const v = diff[rowOffset + x];
-        if (v === 0) continue;
-        // 平方加权：让高速甩动核心残影压倒微弱背景噪点
-        const w = v * v;
-        sumW += w;
-        sumX += x * w;
-        sumY += y * w;
-        activePixels += 1;
-      }
-    }
-
-    const area = Math.max(1, (x1 - x0 + 1) * (y1 - y0 + 1));
-    const activeRatio = activePixels / area;
-    if (activePixels < 5 || activeRatio < 0.012 || sumW < 2400) return null;
-
-    const rawNx = (sumX / sumW) / GRID_W;
-    const rawNy = (sumY / sumW) / GRID_H;
-    // 上下优先约束：水平方向仅跟随 28% 的质心偏移，纵向 100% 紧咬上下挥舞！
-    const nx = verticalPriority ? center.x + (rawNx - center.x) * 0.28 : rawNx;
-    const energy = Math.min(1, activeRatio / 0.2);
-
-    return {
-      point: {
-        x: Math.max(0.0, Math.min(1.0, nx)),
-        y: Math.max(0.0, Math.min(1.0, rawNy)),
-      },
-      energy,
-    };
+    return computeLeadingEdgeCentroid(
+      this.diffMap,
+      GRID_W,
+      GRID_H,
+      x0,
+      x1,
+      y0,
+      y1,
+      center,
+      verticalPriority,
+      velocityY,
+    );
   }
 
   reset(): void {

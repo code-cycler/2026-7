@@ -3,23 +3,32 @@ import { test } from 'node:test';
 import { DICTIONARIES, getTranslations } from '../src/i18n.ts';
 import { computeVideoRect } from '../src/render/renderer.ts';
 import { computeClockSnapshot, formatDurationCompact } from '../src/utils/time.ts';
+import { computeExportCanvasSize, interpolateTrackingFrames } from '../src/utils/recorder.ts';
 import { WaveDetector, computeRhythmGrade } from '../src/utils/waveDetector.ts';
+import { computeLeadingEdgeCentroid } from '../src/vision/motionTracker.ts';
 import { sideToLabel } from '../src/vision/tracker.ts';
 import {
   OneEuroFilter1D,
   SideVoter,
   assignStablePersonIds,
+  associateHandsToCorridors,
+  associateHandsWithoutPose,
   clampToVisibleEdge,
+  computePersonCorridors,
   dedupeHandsSpatial,
+  dedupeRawHandCandidates,
   detectFramingMode,
   groupHandsByHorizontalPairs,
   inferSideWithSpatialFallback,
+  isActiveForegroundPerson,
   isOutlierJump,
   isValidHandGeometry,
   isWristRaisedNormalized,
   matchHandsToPoses,
   predictPointWithDamping,
   screenSideToLabel,
+  synthesizeVirtualPersonsFromUnmatchedHands,
+  type SlotTrackSnapshot,
 } from '../src/vision/trackingMath.ts';
 import type { HandState, PersonPose } from '../src/types.ts';
 
@@ -421,4 +430,353 @@ test('computeVideoRect prioritizes video width with centered padding for edge ha
   // 竖屏 720×1280 视频放入极宽 1600×600 画布：回退等比 contain，确保头部与双手不被裁掉
   const rv = computeVideoRect(1600, 600, 720, 1280);
   assert.ok(rv.dh <= 600 * 0.86 + 0.5 && rv.dw < 1600);
+});
+
+test('isActiveForegroundPerson filters back-facing static passersby while keeping active foreground people', () => {
+  const baseBackPasserby = {
+    noseVis: 0.08,
+    leftEyeVis: 0.05,
+    rightEyeVis: 0.05,
+    leftShoulder: { x: 0.82, y: 0.52 },
+    rightShoulder: { x: 0.94, y: 0.52 },
+    leftShoulderVis: 0.82,
+    rightShoulderVis: 0.78,
+    leftWristVis: 0.12,
+    rightWristVis: 0.1,
+  };
+  // 后排背身无脸无手路人 → 必须剔除
+  assert.equal(isActiveForegroundPerson(baseBackPasserby, 0.48, [{ x: 0.35, y: 0.6 }, { x: 0.55, y: 0.6 }]), false);
+
+  // 面向镜头前景人物（三人并排小肩宽）→ 必须保留
+  const trioMember = {
+    noseVis: 0.88,
+    leftEyeVis: 0.85,
+    rightEyeVis: 0.86,
+    leftShoulder: { x: 0.42, y: 0.46 },
+    rightShoulder: { x: 0.58, y: 0.46 },
+    leftShoulderVis: 0.9,
+    rightShoulderVis: 0.9,
+    leftWristVis: 0.7,
+    rightWristVis: 0.72,
+  };
+  assert.equal(isActiveForegroundPerson(trioMember, 0.18, []), true);
+
+  // 低头背角但手掌就在附近活跃挥舞的前景主角 → 必须保留
+  assert.equal(
+    isActiveForegroundPerson(baseBackPasserby, 0.48, [{ x: 0.86, y: 0.56 }]),
+    true,
+  );
+});
+
+test('computePersonCorridors builds full-width solo corridor and midpoint-split trio corridors', () => {
+  // 单人：放宽至全屏 [-0.14, 1.14] 支持大范围横跳
+  const soloCorridors = computePersonCorridors(
+    [{ stableId: 0, center: { x: 0.3, y: 0.45 }, lastSeenMs: 1000, shoulderWidth: 0.36 }],
+    [],
+    1050,
+    700,
+  );
+  assert.equal(soloCorridors.length, 1);
+  assert.equal(soloCorridors[0].minX, -0.14);
+  assert.equal(soloCorridors[0].maxX, 1.14);
+
+  // 三人：按中点硬隔离，且某人 Pose 短暂失联 400ms 护栏仍然稳固存在
+  const trioCorridors = computePersonCorridors(
+    [
+      { stableId: 0, center: { x: 0.2, y: 0.45 }, lastSeenMs: 1000, shoulderWidth: 0.18 },
+      { stableId: 1, center: { x: 0.5, y: 0.45 }, lastSeenMs: 600, shoulderWidth: 0.18 }, // 失联 400ms
+      { stableId: 2, center: { x: 0.8, y: 0.45 }, lastSeenMs: 1000, shoulderWidth: 0.18 },
+    ],
+    [],
+    1000,
+    700,
+  );
+  assert.equal(trioCorridors.length, 3);
+  assert.ok(Math.abs(trioCorridors[0].maxX - 0.35) < 0.001);
+  assert.ok(Math.abs(trioCorridors[1].minX - 0.35) < 0.001);
+  assert.ok(Math.abs(trioCorridors[1].maxX - 0.65) < 0.001);
+  assert.ok(Math.abs(trioCorridors[2].minX - 0.65) < 0.001);
+});
+
+test('associateHandsToCorridors prevents cross-person hand swapping when middle hand drops', () => {
+  const corridors = computePersonCorridors(
+    [
+      { stableId: 0, center: { x: 0.2, y: 0.45 }, lastSeenMs: 1000, shoulderWidth: 0.18 },
+      { stableId: 1, center: { x: 0.5, y: 0.45 }, lastSeenMs: 1000, shoulderWidth: 0.18 },
+      { stableId: 2, center: { x: 0.8, y: 0.45 }, lastSeenMs: 1000, shoulderWidth: 0.18 },
+    ],
+    [],
+    1000,
+    700,
+  );
+  // 中间人右手漏检，仅剩 5 只手：绝不能错配或整体平移串联
+  const candidates = [
+    { index: 0, wrist: { x: 0.13, y: 0.55 }, hintSide: 'Left' as const, hintScore: 0.9 },
+    { index: 1, wrist: { x: 0.27, y: 0.52 }, hintSide: 'Right' as const, hintScore: 0.9 },
+    { index: 2, wrist: { x: 0.43, y: 0.54 }, hintSide: 'Left' as const, hintScore: 0.88 },
+    { index: 3, wrist: { x: 0.73, y: 0.51 }, hintSide: 'Left' as const, hintScore: 0.91 },
+    { index: 4, wrist: { x: 0.87, y: 0.53 }, hintSide: 'Right' as const, hintScore: 0.89 },
+  ];
+  const assigns = associateHandsToCorridors(candidates, corridors, new Map());
+  assert.equal(assigns.length, 5);
+  const byIdx = new Map(assigns.map((a) => [a.handIndex, `${a.personIndex}:${a.side}`]));
+  assert.equal(byIdx.get(0), '0:Left');
+  assert.equal(byIdx.get(1), '0:Right');
+  assert.equal(byIdx.get(2), '1:Left');
+  assert.equal(byIdx.get(3), '2:Left');
+  assert.equal(byIdx.get(4), '2:Right');
+
+  // 单人高速甩手脱离 Pose 腕部：借助前向预测轨迹仍锁回原 p0-Left
+  const soloCorridor = computePersonCorridors(
+    [{ stableId: 0, center: { x: 0.5, y: 0.5 }, lastSeenMs: 1000, shoulderWidth: 0.4 }],
+    [],
+    1000,
+    700,
+  );
+  const prevTracks = new Map<string, SlotTrackSnapshot>([
+    [
+      'p0-Left',
+      {
+        id: 'p0-Left',
+        personIndex: 0,
+        side: 'Left',
+        wrist: { x: 0.28, y: 0.48 },
+        predictedWrist: { x: 0.26, y: 0.22 },
+        ageMs: 33,
+        seenStreak: 6,
+      },
+    ],
+  ]);
+  const soloAssign = associateHandsToCorridors(
+    [{ index: 0, wrist: { x: 0.25, y: 0.2 }, hintSide: 'Left', hintScore: 0.85 }],
+    soloCorridor,
+    prevTracks,
+  );
+  assert.equal(soloAssign[0]?.slotId, 'p0-Left');
+});
+
+test('isOutlierJump allows fast vertical swings matching prediction while blocking horizontal teleports', () => {
+  // 高速垂直向上挥舞且紧贴预测点 → 必须放行不断连
+  assert.equal(
+    isOutlierJump({ x: 0.3, y: 0.65 }, { x: 0.31, y: 0.32 }, 0.033, 3.2, { x: 0.31, y: 0.34 }, 6.2),
+    false,
+  );
+  // 水平瞬移乱飞 → 必须拦截
+  assert.equal(
+    isOutlierJump({ x: 0.2, y: 0.5 }, { x: 0.72, y: 0.5 }, 0.033, 3.2, { x: 0.22, y: 0.49 }, 6.2),
+    true,
+  );
+});
+
+test('associateHandsWithoutPose keeps stable hand IDs across frames in closeup mode', () => {
+  const prevTracks = new Map<string, SlotTrackSnapshot>([
+    [
+      'p0-Left',
+      {
+        id: 'p0-Left',
+        personIndex: 0,
+        side: 'Left',
+        wrist: { x: 0.32, y: 0.55 },
+        predictedWrist: { x: 0.34, y: 0.42 },
+        ageMs: 33,
+        seenStreak: 5,
+      },
+    ],
+    [
+      'p0-Right',
+      {
+        id: 'p0-Right',
+        personIndex: 0,
+        side: 'Right',
+        wrist: { x: 0.68, y: 0.45 },
+        predictedWrist: { x: 0.66, y: 0.58 },
+        ageMs: 33,
+        seenStreak: 5,
+      },
+    ],
+  ]);
+  // 刻意打乱候选顺序并模拟靠近预测位置
+  const assigns = associateHandsWithoutPose(
+    [
+      { index: 0, wrist: { x: 0.65, y: 0.6 }, hintSide: 'Right', hintScore: 0.85 },
+      { index: 1, wrist: { x: 0.35, y: 0.4 }, hintSide: 'Left', hintScore: 0.85 },
+    ],
+    prevTracks,
+    0,
+  );
+  const byIdx = new Map(assigns.map((a) => [a.handIndex, a.slotId]));
+  assert.equal(byIdx.get(0), 'p0-Right');
+  assert.equal(byIdx.get(1), 'p0-Left');
+});
+
+test('dedupeRawHandCandidates merges double-detected ghost hands before slot assignment', () => {
+  const deduped = dedupeRawHandCandidates([
+    { index: 0, wrist: { x: 0.3, y: 0.5 }, hintSide: 'Left', hintScore: 0.91 },
+    { index: 1, wrist: { x: 0.32, y: 0.51 }, hintSide: 'Left', hintScore: 0.54 },
+    { index: 2, wrist: { x: 0.72, y: 0.48 }, hintSide: 'Right', hintScore: 0.84 },
+  ]);
+  assert.equal(deduped.length, 2);
+  assert.deepEqual(deduped.map((c) => c.index), [0, 2]);
+});
+
+test('synthesizeVirtualPersonsFromUnmatchedHands recovers missing trio member without breaking solo tracking', () => {
+  // 单人仅 2 只手时绝不误派生虚拟人物
+  assert.deepEqual(
+    synthesizeVirtualPersonsFromUnmatchedHands(
+      [{ x: 0.2, y: 0.5 }, { x: 0.8, y: 0.5 }],
+      [{ center: { x: 0.5, y: 0.45 }, shoulderWidth: 0.32 }],
+    ),
+    [],
+  );
+
+  // 三人并排，Pose 漏检了左边第 1 人（只检出中间 0.52 和右边 0.80），但 Hand 检出全部 6 只真手
+  const sixWrists = [
+    { x: 0.14, y: 0.54 },
+    { x: 0.28, y: 0.52 },
+    { x: 0.46, y: 0.55 },
+    { x: 0.58, y: 0.51 },
+    { x: 0.74, y: 0.53 },
+    { x: 0.86, y: 0.52 },
+  ];
+  const poseCenters = [
+    { center: { x: 0.52, y: 0.46 }, shoulderWidth: 0.18 },
+    { center: { x: 0.80, y: 0.46 }, shoulderWidth: 0.18 },
+  ];
+  const virtuals = synthesizeVirtualPersonsFromUnmatchedHands(sixWrists, poseCenters, 3);
+  assert.equal(virtuals.length, 1);
+  assert.ok(virtuals[0].center.x > 0.15 && virtuals[0].center.x < 0.28);
+
+  const tracked = [
+    { stableId: 0, center: poseCenters[0].center, lastSeenMs: 1000, shoulderWidth: 0.18 },
+    { stableId: 1, center: poseCenters[1].center, lastSeenMs: 1000, shoulderWidth: 0.18 },
+    { stableId: 2, center: virtuals[0].center, lastSeenMs: 1000, shoulderWidth: virtuals[0].shoulderWidth },
+  ];
+  const corridors = computePersonCorridors(tracked, [], 1000, 700);
+  assert.equal(corridors.length, 3);
+
+  const assigns = associateHandsToCorridors(
+    sixWrists.map((w, i) => ({ index: i, wrist: w, hintSide: i % 2 === 0 ? 'Left' : 'Right', hintScore: 0.88 })),
+    corridors,
+    new Map(),
+  );
+  assert.equal(assigns.length, 6);
+  const byIdx = new Map(assigns.map((a) => [a.handIndex, `${a.personIndex}:${a.side}`]));
+  assert.equal(byIdx.get(0), '2:Left');
+  assert.equal(byIdx.get(1), '2:Right');
+  assert.equal(byIdx.get(2), '0:Left');
+  assert.equal(byIdx.get(3), '0:Right');
+  assert.equal(byIdx.get(4), '1:Left');
+  assert.equal(byIdx.get(5), '1:Right');
+});
+
+test('computeExportCanvasSize preserves native resolution, aligns even dims, and scales bitrate', () => {
+  // 1080p 竖屏：原样保留 1080×1920，给 22 Mbps
+  const fhd = computeExportCanvasSize(1080, 1920);
+  assert.deepEqual(fhd, { width: 1080, height: 1920, videoBitsPerSecond: 22_000_000 });
+
+  // 720p 竖屏：原样保留 720×1280，给 16 Mbps
+  const hd = computeExportCanvasSize(720, 1280);
+  assert.deepEqual(hd, { width: 720, height: 1280, videoBitsPerSecond: 16_000_000 });
+
+  // 4K 超大源视频：等比限幅长边 1920 且保持偶数
+  const uhd = computeExportCanvasSize(3840, 2160);
+  assert.equal(uhd.width, 1920);
+  assert.equal(uhd.height, 1080);
+  assert.equal(uhd.videoBitsPerSecond, 22_000_000);
+
+  // 奇数尺寸强制对齐偶数
+  const odd = computeExportCanvasSize(721, 1281);
+  assert.equal(odd.width % 2, 0);
+  assert.equal(odd.height % 2, 0);
+});
+
+test('interpolateTrackingFrames smoothly interpolates cached 30fps hands for 60fps export', () => {
+  const f0 = {
+    source: 'camera' as const,
+    persons: [],
+    hands: [{ ...makeHand('p0-Left', 'Left', '6', 0.4, 1.0, 0), anchor: { x: 0.2, y: 0.4 }, angle: 0 }],
+    timestamp: 0,
+    fps: 30,
+    status: 'ok',
+  };
+  const f1 = {
+    source: 'camera' as const,
+    persons: [],
+    hands: [{ ...makeHand('p0-Left', 'Left', '6', 0.6, 1.0, 33), anchor: { x: 0.4, y: 0.6 }, angle: 0.4 }],
+    timestamp: 33,
+    fps: 30,
+    status: 'ok',
+  };
+  const samples = [
+    { timeSec: 0, frame: f0 },
+    { timeSec: 1 / 30, frame: f1 },
+  ];
+
+  // 正中时间点：精确插值到中点
+  const mid = interpolateTrackingFrames(samples, 1 / 60);
+  assert.equal(mid.hands.length, 1);
+  assert.ok(Math.abs(mid.hands[0].anchor.x - 0.3) < 0.001);
+  assert.ok(Math.abs(mid.hands[0].anchor.y - 0.5) < 0.001);
+  assert.ok(Math.abs(mid.hands[0].angle - 0.2) < 0.001);
+
+  // 越界时间返回首尾帧
+  assert.equal(interpolateTrackingFrames(samples, -0.1).hands[0].anchor.x, 0.2);
+  assert.equal(interpolateTrackingFrames(samples, 1.0).hands[0].anchor.x, 0.4);
+});
+
+test('computeLeadingEdgeCentroid biases toward motion leading edge to eliminate blur lag', () => {
+  const gw = 64;
+  const gh = 80;
+  const diff = new Uint8Array(gw * gh);
+  // 构造一段模拟低快门模糊拖尾的垂直条状运动像素（y = 20..50）
+  for (let y = 20; y <= 50; y++) {
+    for (let x = 28; x <= 34; x++) {
+      diff[y * gw + x] = 40;
+    }
+  }
+  const center = { x: 0.5, y: 0.45 };
+  const neutral = computeLeadingEdgeCentroid(diff, gw, gh, 20, 42, 10, 60, center, true, 0);
+  const movingUp = computeLeadingEdgeCentroid(diff, gw, gh, 20, 42, 10, 60, center, true, -2.5);
+  const movingDown = computeLeadingEdgeCentroid(diff, gw, gh, 20, 42, 10, 60, center, true, 2.5);
+  assert.ok(neutral && movingUp && movingDown);
+  assert.ok(
+    movingUp.point.y < neutral.point.y - 0.05,
+    `Expected upward leading edge (${movingUp.point.y}) well above neutral (${neutral.point.y})`,
+  );
+  assert.ok(
+    movingDown.point.y > neutral.point.y + 0.05,
+    `Expected downward leading edge (${movingDown.point.y}) well below neutral (${neutral.point.y})`,
+  );
+});
+
+test('synthesizeVirtualPersonsFromUnmatchedHands blocks stray solo reflection when requirePair is true', () => {
+  // 单人前景主角 + 1 只远离主角的背景假手：requirePair=true 时必须拦截
+  const blocked = synthesizeVirtualPersonsFromUnmatchedHands(
+    [{ x: 0.36, y: 0.5 }, { x: 0.64, y: 0.5 }, { x: 0.92, y: 0.45 }],
+    [{ center: { x: 0.5, y: 0.46 }, shoulderWidth: 0.34 }],
+    3,
+    true,
+  );
+  assert.deepEqual(blocked, []);
+
+  // 成对 2 只离群真手依然可以合法派生
+  const allowed = synthesizeVirtualPersonsFromUnmatchedHands(
+    [{ x: 0.14, y: 0.5 }, { x: 0.24, y: 0.5 }, { x: 0.52, y: 0.5 }, { x: 0.68, y: 0.5 }],
+    [{ center: { x: 0.6, y: 0.46 }, shoulderWidth: 0.28 }],
+    3,
+    true,
+  );
+  assert.equal(allowed.length, 1);
+});
+
+test('isOutlierJump and predictPointWithDamping support large solo vertical swings', () => {
+  // 单人大振幅垂直甩手（单帧位移 0.42，maxSpeedY=8.5）必须放行不断连
+  assert.equal(
+    isOutlierJump({ x: 0.32, y: 0.72 }, { x: 0.33, y: 0.3 }, 0.033, 3.4, undefined, 8.5),
+    false,
+  );
+  // 大初速度预测支持超过旧 0.095 限幅的垂直前向位移，同时严格限制水平偏移 <= 0.025
+  const pred = predictPointWithDamping({ x: 0.5, y: 0.6 }, 3.0, -5.0, 0.04, 8, true);
+  assert.ok(0.6 - pred.y > 0.1, `Expected large vertical step > 0.10, got ${0.6 - pred.y}`);
+  assert.ok(Math.abs(pred.x - 0.5) <= 0.0251, `Expected tight horizontal clamp <= 0.025, got ${pred.x - 0.5}`);
 });

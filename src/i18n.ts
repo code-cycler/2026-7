@@ -91,6 +91,8 @@ export interface Translations {
   peopleUnlimited: string;
   videoExportBtn: string;
   videoExportingPrefix: string;
+  videoExportAnalyzingPrefix: string;
+  videoExportRecordingPrefix: string;
   videoExportStartedToast: string;
   videoExportDoneToast: string;
   optMirror: string;
@@ -237,6 +239,8 @@ const ZH: Translations = {
   peopleUnlimited: '不限',
   videoExportBtn: '导出成片',
   videoExportingPrefix: '导出',
+  videoExportAnalyzingPrefix: '分析中',
+  videoExportRecordingPrefix: '高清录制',
   videoExportStartedToast: '正在从头播放并导出带特效视频（保留原声）...',
   videoExportDoneToast: '特效成片已导出下载！',
   optMirror: '画面镜像翻转',
@@ -402,6 +406,8 @@ const EN: Translations = {
   peopleUnlimited: 'Auto',
   videoExportBtn: 'Export',
   videoExportingPrefix: 'Export',
+  videoExportAnalyzingPrefix: 'Analyzing',
+  videoExportRecordingPrefix: 'Recording HD',
   videoExportStartedToast: 'Exporting video with effects & audio from start...',
   videoExportDoneToast: 'Exported video downloaded!',
   optMirror: 'Mirror Camera',
