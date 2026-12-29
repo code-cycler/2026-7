@@ -128,6 +128,8 @@ export interface FontPreset {
   skewX: number; // 倾斜角度营造动感
   strokeWidthRatio: number;
   useGlitch?: boolean;
+  /** 视觉渲染风格变体：确保即使离线回退字体时 7 款艺术字也肉眼截然不同 */
+  visualStyle: 'solid' | 'outline' | 'glitch' | 'chrome' | 'neon-tube' | 'retro' | 'pixel';
 }
 
 export interface AppSettings {

@@ -838,6 +838,15 @@ class SixSevenApp {
         this.settings.fontId = id;
         saveSettings(this.settings);
         this.syncUiFromSettings();
+        // 切换字体后立即清空离屏精灵缓存，并主动触发 WebFont 加载完成后再次刷新
+        this.particles.clearSpriteCache();
+        const preset = getFontById(id);
+        if (document.fonts && document.fonts.load) {
+          void document.fonts.load(`${preset.weight} 64px ${preset.family}`).then(() => {
+            this.particles.clearSpriteCache();
+          }).catch(() => {});
+        }
+        this.showToast(`${this.t.fonts[id] ?? preset.name}`);
       });
     });
 
@@ -1300,8 +1309,12 @@ class SixSevenApp {
       this.settings.customPrimary,
       this.settings.customSecondary,
     );
+    const prevFontId = this.cachedFont.id;
     this.cachedPalette = palette;
     this.cachedFont = getFontById(this.settings.fontId);
+    if (prevFontId !== this.cachedFont.id) {
+      this.particles.clearSpriteCache();
+    }
     document.documentElement.style.setProperty('--primary', palette.primary);
     document.documentElement.style.setProperty('--secondary', palette.secondary);
     document.documentElement.style.setProperty('--accent', palette.accent);

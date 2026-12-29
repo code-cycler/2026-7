@@ -9,6 +9,7 @@ import {
   OneEuroFilter1D,
   SideVoter,
   assignStablePersonIds,
+  clampToVisibleEdge,
   dedupeHandsSpatial,
   detectFramingMode,
   inferSideWithSpatialFallback,
@@ -380,6 +381,8 @@ test('isOutlierJump and predictPointWithDamping prevent flying 6/7 artifacts', (
   // NaN 免疫校验
   const safe = predictPointWithDamping({ x: Number.NaN, y: 0.5 }, Number.NaN, Number.NaN, Number.NaN, 10);
   assert.ok(Number.isFinite(safe.x) && Number.isFinite(safe.y));
+  // 边缘安全吸附校验：手挥出画面外依然保留贴纸在可视边缘
+  assert.deepEqual(clampToVisibleEdge({ x: -0.1, y: 1.2 }), { x: 0.048, y: 0.92 });
 });
 
 test('WaveDetector stays immune to NaN hand velocity', () => {

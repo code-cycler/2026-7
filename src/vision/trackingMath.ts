@@ -101,8 +101,8 @@ export function isValidHandGeometry(landmarks: Point2D[]): boolean {
   const ratio = palmWidth / Math.max(0.001, palmLen);
   if (ratio < 0.22 || ratio > 2.3) return false;
 
-  // 至少关键点在屏幕合理范围内
-  if (wrist.x < -0.04 || wrist.x > 1.04 || wrist.y < -0.04 || wrist.y > 1.04) return false;
+  // 放宽边缘容忍：手甩到画面外半只（-0.14..1.14）仍视为有效手，交由渲染层边缘吸附保持 6/7 跟随
+  if (wrist.x < -0.14 || wrist.x > 1.14 || wrist.y < -0.14 || wrist.y > 1.14) return false;
   return true;
 }
 
@@ -186,9 +186,18 @@ export function predictPointWithDamping(
   // 单步预测最大位移限制在 0.09 以内，杜绝过冲飞走
   const dx = Math.max(-0.09, Math.min(0.09, svx * effectiveDt));
   const dy = Math.max(-0.09, Math.min(0.09, svy * effectiveDt));
+  // 边缘安全吸附：手甩出画外时把 6/7 牢牢钉在可视边缘内侧，不消失不裁切
   return {
-    x: Math.max(0.03, Math.min(0.97, sx + dx)),
-    y: Math.max(0.05, Math.min(0.95, sy + dy)),
+    x: Math.max(0.048, Math.min(0.952, sx + dx)),
+    y: Math.max(0.08, Math.min(0.92, sy + dy)),
+  };
+}
+
+/** 贴纸边缘吸附：保证手挥出画面半只时 6/7 依然完整贴在画框边缘跟随 */
+export function clampToVisibleEdge(pt: Point2D): Point2D {
+  return {
+    x: Math.max(0.048, Math.min(0.952, finiteOr(pt.x, 0.5))),
+    y: Math.max(0.08, Math.min(0.92, finiteOr(pt.y, 0.5))),
   };
 }
 

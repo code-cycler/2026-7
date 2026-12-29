@@ -732,46 +732,110 @@ export class SceneRenderer {
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
 
-      // 双层描边发光：零 shadowBlur 同样霓虹感十足，大幅减少低端机/多人高分屏 GPU 模糊开销
-      if (lowFx) {
-        ctx.lineWidth = Math.max(12, digitSize * (font.strokeWidthRatio + 0.05));
+      // 根据 visualStyle 渲染 7 款截然不同的艺术字视觉风格（离线回退字体下依然一眼区分！）
+      const vStyle = font.visualStyle;
+      if (vStyle === 'outline') {
+        // 先锋镂空：外层粗荧光描边 + 内层亮白细描边，通透中空
         ctx.lineJoin = 'round';
-        ctx.strokeStyle = this.hexToRgba(color, 0.34);
+        ctx.lineWidth = Math.max(11, digitSize * 0.11);
+        ctx.strokeStyle = this.hexToRgba(color, 0.92);
         ctx.strokeText(st.label, 0, 0);
-      } else {
-        ctx.shadowColor = color;
-        ctx.shadowBlur = 18 + intensity * 10;
-      }
-
-      // 故障重影（特定字体或高速挥舞）
-      if (font.useGlitch || intensity > 0.55) {
-        const offset = 4 + intensity * 8;
+        ctx.lineWidth = Math.max(3, digitSize * 0.032);
+        ctx.strokeStyle = '#ffffff';
+        ctx.strokeText(st.label, 0, 0);
+        ctx.fillStyle = this.hexToRgba(color, 0.12);
+        ctx.fillText(st.label, 0, 0);
+      } else if (vStyle === 'glitch') {
+        // 故障赛博：强烈 RGB 错位重影 + 扫描抖动
+        const jitter = 6 + intensity * 12 + Math.sin(nowMs * 0.04) * 3;
         ctx.save();
-        ctx.globalAlpha *= 0.5;
-        ctx.fillStyle = oppColor;
-        ctx.fillText(st.label, -offset, 2);
-        ctx.fillStyle = palette.accent;
-        ctx.fillText(st.label, offset, -2);
+        ctx.globalAlpha *= 0.82;
+        ctx.fillStyle = '#ff0055';
+        ctx.fillText(st.label, -jitter, 3);
+        ctx.fillStyle = '#00f5ff';
+        ctx.fillText(st.label, jitter, -3);
         ctx.restore();
+        ctx.lineWidth = Math.max(6, digitSize * 0.06);
+        ctx.strokeStyle = '#090910';
+        ctx.strokeText(st.label, 0, 0);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(st.label, 0, 0);
+      } else if (vStyle === 'chrome') {
+        // 机甲镀铬：高反差金属三段反射渐变 + 冰锐描边
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
+        ctx.fillText(st.label, 10, 12);
+        ctx.lineWidth = Math.max(8, digitSize * 0.075);
+        ctx.strokeStyle = '#0b1020';
+        ctx.strokeText(st.label, 0, 0);
+        const chromeGrad = ctx.createLinearGradient(0, -digitSize * 0.5, 0, digitSize * 0.5);
+        chromeGrad.addColorStop(0, '#ffffff');
+        chromeGrad.addColorStop(0.38, color);
+        chromeGrad.addColorStop(0.5, '#0b1224');
+        chromeGrad.addColorStop(0.62, '#ffffff');
+        chromeGrad.addColorStop(1, oppColor);
+        ctx.fillStyle = chromeGrad;
+        ctx.fillText(st.label, 0, 0);
+      } else if (vStyle === 'neon-tube') {
+        // 霓虹灯管：深暗管壁 + 极亮细白灯芯
+        ctx.lineWidth = Math.max(16, digitSize * 0.14);
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = this.hexToRgba(color, 0.35);
+        ctx.strokeText(st.label, 0, 0);
+        ctx.lineWidth = Math.max(9, digitSize * 0.08);
+        ctx.strokeStyle = color;
+        ctx.strokeText(st.label, 0, 0);
+        ctx.lineWidth = Math.max(3, digitSize * 0.025);
+        ctx.strokeStyle = '#ffffff';
+        ctx.strokeText(st.label, 0, 0);
+        ctx.fillStyle = 'rgba(8, 8, 16, 0.8)';
+        ctx.fillText(st.label, 0, 0);
+      } else if (vStyle === 'retro') {
+        // 酸性复古：双层偏移硬阴影 + 粗白复古外框
+        ctx.fillStyle = oppColor;
+        ctx.fillText(st.label, 12, 12);
+        ctx.fillStyle = '#15081d';
+        ctx.fillText(st.label, 6, 6);
+        ctx.lineWidth = Math.max(10, digitSize * 0.09);
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = '#ffffff';
+        ctx.strokeText(st.label, 0, 0);
+        ctx.fillStyle = color;
+        ctx.fillText(st.label, 0, 0);
+      } else {
+        // 街头积木 (solid) / 像素街机 (pixel)：立体硬投影 + 高对比粗描边 + 渐变填充
+        if (lowFx) {
+          ctx.lineWidth = Math.max(12, digitSize * (font.strokeWidthRatio + 0.05));
+          ctx.lineJoin = 'round';
+          ctx.strokeStyle = this.hexToRgba(color, 0.34);
+          ctx.strokeText(st.label, 0, 0);
+        } else {
+          ctx.shadowColor = color;
+          ctx.shadowBlur = 18 + intensity * 10;
+        }
+        if (intensity > 0.55) {
+          const offset = 4 + intensity * 8;
+          ctx.save();
+          ctx.globalAlpha *= 0.45;
+          ctx.fillStyle = oppColor;
+          ctx.fillText(st.label, -offset, 2);
+          ctx.fillStyle = palette.accent;
+          ctx.fillText(st.label, offset, -2);
+          ctx.restore();
+        }
+        const shadowStep = vStyle === 'pixel' ? 10 : 7;
+        ctx.fillStyle = vStyle === 'pixel' ? '#090910' : 'rgba(0, 0, 0, 0.58)';
+        ctx.fillText(st.label, shadowStep, shadowStep + 2);
+        ctx.lineWidth = Math.max(8, digitSize * font.strokeWidthRatio);
+        ctx.lineJoin = vStyle === 'pixel' ? 'miter' : 'round';
+        ctx.strokeStyle = '#090910';
+        ctx.strokeText(st.label, 0, 0);
+        const grad = ctx.createLinearGradient(0, -digitSize * 0.45, 0, digitSize * 0.45);
+        grad.addColorStop(0, '#ffffff');
+        grad.addColorStop(0.28, color);
+        grad.addColorStop(1, color);
+        ctx.fillStyle = grad;
+        ctx.fillText(st.label, 0, 0);
       }
-
-      // 立体硬投影
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
-      ctx.fillText(st.label, 8, 10);
-
-      // 高对比粗描边
-      ctx.lineWidth = Math.max(8, digitSize * font.strokeWidthRatio);
-      ctx.lineJoin = 'round';
-      ctx.strokeStyle = '#090910';
-      ctx.strokeText(st.label, 0, 0);
-
-      // 内部潮流渐变填充
-      const grad = ctx.createLinearGradient(0, -digitSize * 0.45, 0, digitSize * 0.45);
-      grad.addColorStop(0, '#ffffff');
-      grad.addColorStop(0.28, color);
-      grad.addColorStop(1, color);
-      ctx.fillStyle = grad;
-      ctx.fillText(st.label, 0, 0);
 
       // 多人同框时才显示 P1/P2/P3 小角标，默认单人保持极致干净（画面直观呈 [202] [6] [7]）
       if (frame.persons.length > 1) {

@@ -122,6 +122,28 @@ export class ParticleSystem {
       if (label === '✦') {
         g.fillStyle = color;
         g.fillText('✦', mid, mid);
+      } else if (font.visualStyle === 'outline') {
+        g.lineWidth = 4.5;
+        g.strokeStyle = color;
+        g.strokeText(label, mid, mid);
+        g.lineWidth = 1.5;
+        g.strokeStyle = '#ffffff';
+        g.strokeText(label, mid, mid);
+      } else if (font.visualStyle === 'glitch') {
+        g.fillStyle = '#ff2e97';
+        g.fillText(label, mid - 3, mid + 1);
+        g.fillStyle = '#00f5ff';
+        g.fillText(label, mid + 3, mid - 1);
+        g.fillStyle = color;
+        g.fillText(label, mid, mid);
+      } else if (font.visualStyle === 'retro') {
+        g.fillStyle = '#14081c';
+        g.fillText(label, mid + 4, mid + 4);
+        g.lineWidth = 4;
+        g.strokeStyle = '#ffffff';
+        g.strokeText(label, mid, mid);
+        g.fillStyle = color;
+        g.fillText(label, mid, mid);
       } else {
         g.lineWidth = Math.max(3, fontSize * 0.08);
         g.lineJoin = 'round';

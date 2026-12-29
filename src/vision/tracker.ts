@@ -20,6 +20,7 @@ import {
   OneEuroFilter2D,
   SideVoter,
   assignStablePersonIds,
+  clampToVisibleEdge,
   dedupeHandsSpatial,
   detectFramingMode,
   isOutlierJump,
@@ -42,6 +43,7 @@ const HAND_MODEL_URL =
 // 平衡拒识、抗模糊、多人检出与流畅度
 const MIN_POSE_VISIBILITY = 0.28;
 const COASTING_MAX_MS = 240;
+const EDGE_COASTING_MAX_MS = 380; // 手刚甩出画框边缘时给予更长平滑保持窗口，不突然消失
 const UNLIMITED_MAX_POSES = 5;
 const UNLIMITED_MAX_HANDS = 10;
 const INFER_DIM_SINGLE = 384; // 单人/竖屏极速降采样
@@ -580,10 +582,10 @@ export class VisionTracker {
         -0.85,
         Math.min(0.85, (Math.atan2(middleMcp.y - rawWrist.y, middleMcp.x - rawWrist.x) + Math.PI / 2) * 0.82),
       );
-      const rawAnchor: Point2D = {
+      const rawAnchor: Point2D = clampToVisibleEdge({
         x: palmCenter.x,
-        y: Math.max(0.06, palmCenter.y - 0.012),
-      };
+        y: palmCenter.y - 0.012,
+      });
 
       const match = matchByHandIdx.get(cand.index);
       let personIndex = 0;
@@ -729,7 +731,8 @@ export class VisionTracker {
       for (const pair of wristItems) {
         if (!pair.wrist) continue;
         const rawW = pair.wrist;
-        if (rawW.x < 0.03 || rawW.x > 0.97 || rawW.y < 0.03 || rawW.y > 0.95) continue;
+        // 放宽边缘允许范围：手挥出半只到画面外时依然追踪并吸附在边缘
+        if (rawW.x < -0.08 || rawW.x > 1.08 || rawW.y < -0.08 || rawW.y > 1.08) continue;
 
         const slotSide: 'Left' | 'Right' = rawW.x < cx ? 'Left' : 'Right';
         const key = `p${p.personIndex}-${slotSide}`;
@@ -747,10 +750,10 @@ export class VisionTracker {
           existing.outlierStreak = 0;
         }
 
-        const rawAnchor: Point2D = {
+        const rawAnchor: Point2D = clampToVisibleEdge({
           x: rawW.x,
-          y: Math.max(0.06, rawW.y - Math.max(0.025, p.shoulderWidth * 0.14)),
-        };
+          y: rawW.y - Math.max(0.025, p.shoulderWidth * 0.14),
+        });
         let rawAngle = 0;
         if (pair.elbow) {
           const dx = rawW.x - pair.elbow.x;
@@ -835,12 +838,16 @@ export class VisionTracker {
     for (const [k, rec] of this.prevHands.entries()) {
       if (activeHandIds.has(k) || seenCoastingKeys.has(k)) continue;
       const ageMs = nowMs - rec.lastSeenMs;
-      if (ageMs <= COASTING_MAX_MS && rec.raised && rec.seenStreak >= 2) {
+      // 手在画面边缘（刚甩出画外）时使用更长的保持窗口，避免 6/7 在边缘一闪一闪
+      const isNearEdge =
+        rec.anchor.x < 0.13 || rec.anchor.x > 0.87 || rec.anchor.y < 0.14 || rec.anchor.y > 0.84;
+      const maxCoastMs = isNearEdge ? EDGE_COASTING_MAX_MS : COASTING_MAX_MS;
+      if (ageMs <= maxCoastMs && rec.raised && rec.seenStreak >= 2) {
         const lbl = sideToLabel(rec.slotSide, opts.mappingMode, yearIsLeft);
         if (enforceSinglePair && seenCoastingLabels.has(lbl)) continue;
 
         const dtCoast = ageMs / 1000;
-        const decay = Math.max(0.22, 1 - ageMs / COASTING_MAX_MS);
+        const decay = Math.max(0.22, 1 - ageMs / maxCoastMs);
         let predAnchor = predictPointWithDamping(rec.anchor, rec.vx, rec.vy, dtCoast, 9);
         let predWrist = predictPointWithDamping(rec.wrist, rec.vx, rec.vy, dtCoast, 9);
         let predVx = rec.vx * decay;
