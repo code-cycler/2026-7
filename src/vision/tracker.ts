@@ -14,16 +14,29 @@ import type {
   Point2D,
   TrackingFrame,
 } from '../types.ts';
-import { MotionTracker } from './motionTracker.ts';
 import {
+  applyLowLightSharpenRGBA,
+  buildGammaLut,
+  computeLowLightProfile,
+  computeRoiCropBox,
+  mapRoiPointToNormalized,
+} from './lowLightEnhance.ts';
+import { MotionTracker } from './motionTracker.ts';
+import { OnnxHandDetector, type OnnxHandBox } from './onnxHandDetector.ts';
+import {
+  HandKalman2D,
   OneEuroFilter1D,
   OneEuroFilter2D,
   SideVoter,
+  applyLowSpeedDeadzone,
   assignStablePersonIds,
   associateHandsToCorridors,
   associateHandsWithoutPose,
   clampToVisibleEdge,
+  computeHandLandmarkAnchor,
+  computeOnnxBoxAnchor,
   computePersonCorridors,
+  computePosePalmAnchor,
   dedupeHandsSpatial,
   dedupeRawHandCandidates,
   detectFramingMode,
@@ -42,19 +55,23 @@ import {
 } from './trackingMath.ts';
 
 const WASM_CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35/wasm';
-const POSE_MODEL_URL =
+const POSE_MODEL_FULL_URL =
+  'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task';
+const POSE_MODEL_LITE_URL =
   'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
 const HAND_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
-// 平衡拒识、低光照抗模糊、单人连贯性、三人 6 手零串联与流畅度
+// 平衡拒识、暗光运动模糊、全向手、单人连贯性、三人 6 手零串联与流畅度
 const MIN_POSE_VISIBILITY = 0.2;
 const COASTING_MAX_MS = 320;
 const EDGE_COASTING_MAX_MS = 420; // 手刚甩出画框边缘时给予更长平滑保持窗口，不突然消失
-const MOTION_ASSIST_COASTING_MAX_MS = 560; // 单人暗光大动作持续命中前缘帧差时的最长无缝接力窗口
+const MOTION_ASSIST_COASTING_MAX_MS = 600; // 单人暗光大动作持续命中前缘帧差时的最长无缝接力窗口
 const UNLIMITED_MAX_POSES = 5;
 const UNLIMITED_MAX_HANDS = 10;
-const INFER_DIM_SINGLE = 384; // 实时摄像头单人/竖屏极速降采样
+const INFER_DIM_SINGLE_FAST = 384; // 实时帧耗过高时回退尺寸
+const INFER_DIM_SINGLE = 416; // 单人精追默认推理尺寸（平衡暗光侧手与 >=30 FPS）
+const ROI_SIZE = 192; // 单人局部 ROI 放大精检小画布边长
 
 interface PrevHandRecord {
   wrist: Point2D;
@@ -70,9 +87,13 @@ interface PrevHandRecord {
   label: HandLabel;
   slotSide: 'Left' | 'Right';
   personIndex: number;
+  lastSource: 'hand' | 'roi' | 'onnx' | 'pose' | 'coast';
+  sourceOffsetX: number;
+  sourceOffsetY: number;
   wristFilter: OneEuroFilter2D;
   anchorFilter: OneEuroFilter2D;
   angleFilter: OneEuroFilter1D;
+  kalman: HandKalman2D;
   sideVoter: SideVoter;
 }
 
@@ -131,10 +152,11 @@ const DEFAULT_VISION_LABELS: VisionStatusLabels = {
 export class VisionTracker {
   private poseLandmarker: PoseLandmarker | null = null;
   private handLandmarker: HandLandmarker | null = null;
+  private roiHandLandmarker: HandLandmarker | null = null;
   private ready = false;
   private loading = false;
   private statusText = '等待启动摄像头与视觉模型';
-  private maxPeople = 0; // 0 代表不限（自适应多人）
+  private maxPeople = 1; // 默认单人精追；0 代表不限（自适应多人）
   private prevHands = new Map<string, PrevHandRecord>();
   private trackedPersons: TrackedPersonCenter[] = [];
   private nextPersonIdRef = { value: 0 };
@@ -149,9 +171,17 @@ export class VisionTracker {
   private cachedPoseResult: { landmarks?: NormalizedLandmark[][] } = { landmarks: [] };
   private inferCanvas: HTMLCanvasElement | null = null;
   private inferCtx: CanvasRenderingContext2D | null = null;
+  private roiCanvas: HTMLCanvasElement | null = null;
+  private roiCtx: CanvasRenderingContext2D | null = null;
   private inferTick = 0;
+  private lastInferCostMs = 12;
+  private roiRescueHits = 0;
+  private posePalmHits = 0;
+  private onnxHandHits = 0;
+  private roiTurnToggle = 0;
   private adaptiveIntervalBoostMs = 0;
   private smoothFps = 0;
+  private onnx = new OnnxHandDetector();
 
   // 复用临时集合，消除每帧 GC 分配开销
   private reusePrevTracks = new Map<string, SlotTrackSnapshot>();
@@ -165,8 +195,8 @@ export class VisionTracker {
   // 缓存上次结果避免在相同视频帧重复推理
   private lastFrame: TrackingFrame | null = null;
 
-  /** 切换视频或循环重播时重置历史轨迹与人物护栏，避免跨视频串号 */
-  resetTrackingState(): void {
+  /** 切换视频或循环重播时重置历史轨迹与人物护栏；循环重播时可保留累计诊断计数 */
+  resetTrackingState(clearDiagnostics = true): void {
     this.prevHands.clear();
     this.trackedPersons = [];
     this.nextPersonIdRef.value = 0;
@@ -177,7 +207,38 @@ export class VisionTracker {
     this.lastVideoTime = -1;
     this.lastDetectMs = 0;
     this.lastFrame = null;
+    if (clearDiagnostics) {
+      this.roiRescueHits = 0;
+      this.posePalmHits = 0;
+      this.onnxHandHits = 0;
+    }
+    this.onnx.reset();
     this.motion.reset();
+  }
+
+  getDiagnostics(): {
+    roiRescueHits: number;
+    posePalmHits: number;
+    onnxHandHits: number;
+    onnxReady: boolean;
+    onnxProvider: string;
+    onnxAvgInferMs: number;
+  } {
+    const onnxStatus = this.onnx.getStatus();
+    return {
+      roiRescueHits: this.roiRescueHits,
+      posePalmHits: this.posePalmHits,
+      onnxHandHits: this.onnxHandHits,
+      onnxReady: onnxStatus.ready,
+      onnxProvider: onnxStatus.provider,
+      onnxAvgInferMs: onnxStatus.avgInferMs,
+    };
+  }
+
+  /** 供离线二遍高清导出 Pass 1 同步获取当前帧 ONNX 全向手框 */
+  async awaitOnnxForOffline(video: HTMLVideoElement, nowMs: number, mirror: boolean): Promise<void> {
+    if (!this.onnx.isReady()) return;
+    await this.onnx.detectSync(video, nowMs, mirror, this.motion.getAverageLuma());
   }
 
   getStatus(): string {
@@ -201,31 +262,57 @@ export class VisionTracker {
     if (this.ready && this.maxPeople === maxPeople) return;
 
     this.loading = true;
-    // 0 表示「不限（自动多人）」：向 MediaPipe 申请高容量（8人/16手），由 Spatial NMS 精确控场防假手
+    // 0 表示「不限（自动多人）」；单人底层也预留 2 Pose / 4 Hand 候选冗余防重影挤占真手（最终输出仍严控 1 人 2 手）
     this.maxPeople = maxPeople <= 0 ? 0 : Math.max(1, Math.min(10, Math.round(maxPeople)));
-    const modelMaxPoses = this.maxPeople === 0 ? UNLIMITED_MAX_POSES : this.maxPeople;
-    const modelMaxHands = this.maxPeople === 0 ? UNLIMITED_MAX_HANDS : this.maxPeople * 2;
+    const modelMaxPoses = this.maxPeople === 0 ? UNLIMITED_MAX_POSES : Math.max(2, this.maxPeople);
+    const modelMaxHands = this.maxPeople === 0 ? UNLIMITED_MAX_HANDS : Math.max(4, this.maxPeople * 2);
     const report = (msg: string) => {
       this.statusText = msg;
       onProgress?.(msg);
     };
 
     try {
-      this.dispose();
+      // 已就绪时优先使用 setOptions 零网络热更新人数容量，50ms 瞬切且绝不因公网抖动报废引擎
+      if (this.ready && this.poseLandmarker && this.handLandmarker) {
+        try {
+          await this.poseLandmarker.setOptions({ numPoses: modelMaxPoses });
+          await this.handLandmarker.setOptions({ numHands: modelMaxHands });
+          this.resetTrackingState(true);
+          if (!this.onnx.isReady()) {
+            void this.onnx.init();
+          }
+          report(labels.ready);
+          return;
+        } catch {
+          // 热更新不支持或失败时回退到完整重建（先建新再替换旧）
+        }
+      }
+
       report(labels.loadingWasm);
       const vision = await FilesetResolver.forVisionTasks(WASM_CDN);
 
-      // 优先尝试 GPU 加速，不支持或创建失败时自动回退到 CPU
+      // 先创建新实例，全部成功后再替换并关闭旧实例，避免网络抖动清空可用引擎
       report(labels.loadingPose);
-      this.poseLandmarker = await this.createPoseLandmarker(vision, modelMaxPoses);
+      const nextPose = await this.createPoseLandmarker(vision, modelMaxPoses);
 
       report(labels.loadingHand);
-      this.handLandmarker = await this.createHandLandmarker(vision, modelMaxHands);
+      const nextHand = await this.createHandLandmarker(vision, modelMaxHands);
+      // 专用于单人局部 ROI 放大二次精检的 IMAGE 模式检测器（复用浏览器已缓存的同一模型权重）
+      const nextRoiHand = await this.createRoiHandLandmarker(vision);
 
+      this.dispose();
+      this.poseLandmarker = nextPose;
+      this.handLandmarker = nextHand;
+      this.roiHandLandmarker = nextRoiHand;
       this.ready = true;
       report(labels.ready);
+      // 后台非阻塞预热轻量 ONNX 全向手部检测模型（绝不阻塞首屏就绪）
+      void this.onnx.init();
     } catch (err) {
-      this.ready = false;
+      // 仅在没有旧可用实例时才置 ready=false
+      if (!this.poseLandmarker || !this.handLandmarker) {
+        this.ready = false;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       report(`${labels.failedPrefix}${msg.slice(0, 80)}`);
       throw err;
@@ -238,24 +325,31 @@ export class VisionTracker {
     vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>,
     numPoses: number,
   ): Promise<PoseLandmarker> {
+    const optsBase = {
+      runningMode: 'VIDEO' as const,
+      numPoses,
+      minPoseDetectionConfidence: 0.38,
+      minPosePresenceConfidence: 0.34,
+      minTrackingConfidence: 0.24,
+    };
+    // 三级兜底：full+GPU → full+CPU → lite+CPU
     try {
       return await PoseLandmarker.createFromOptions(vision, {
-        baseOptions: { modelAssetPath: POSE_MODEL_URL, delegate: 'GPU' },
-        runningMode: 'VIDEO',
-        numPoses,
-        minPoseDetectionConfidence: 0.42,
-        minPosePresenceConfidence: 0.36,
-        minTrackingConfidence: 0.26,
+        baseOptions: { modelAssetPath: POSE_MODEL_FULL_URL, delegate: 'GPU' },
+        ...optsBase,
       });
     } catch {
-      return await PoseLandmarker.createFromOptions(vision, {
-        baseOptions: { modelAssetPath: POSE_MODEL_URL, delegate: 'CPU' },
-        runningMode: 'VIDEO',
-        numPoses,
-        minPoseDetectionConfidence: 0.42,
-        minPosePresenceConfidence: 0.36,
-        minTrackingConfidence: 0.26,
-      });
+      try {
+        return await PoseLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: POSE_MODEL_FULL_URL, delegate: 'CPU' },
+          ...optsBase,
+        });
+      } catch {
+        return await PoseLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: POSE_MODEL_LITE_URL, delegate: 'CPU' },
+          ...optsBase,
+        });
+      }
     }
   }
 
@@ -263,45 +357,77 @@ export class VisionTracker {
     vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>,
     numHands: number,
   ): Promise<HandLandmarker> {
+    const optsBase = {
+      runningMode: 'VIDEO' as const,
+      numHands,
+      // 搭配全向几何校验 + Spatial NMS 强拒识，适度降低阈值确保暗光/侧手/模糊/三人远景 6 只手全检出
+      minHandDetectionConfidence: 0.28,
+      minHandPresenceConfidence: 0.26,
+      minTrackingConfidence: 0.2,
+    };
     try {
       return await HandLandmarker.createFromOptions(vision, {
         baseOptions: { modelAssetPath: HAND_MODEL_URL, delegate: 'GPU' },
-        runningMode: 'VIDEO',
-        numHands,
-        // 搭配几何校验 + Spatial NMS 强拒识，适度降低阈值确保低光照/运动模糊/三人远景 6 只手全检出
-        minHandDetectionConfidence: 0.34,
-        minHandPresenceConfidence: 0.3,
-        minTrackingConfidence: 0.24,
+        ...optsBase,
       });
     } catch {
       return await HandLandmarker.createFromOptions(vision, {
         baseOptions: { modelAssetPath: HAND_MODEL_URL, delegate: 'CPU' },
-        runningMode: 'VIDEO',
-        numHands,
-        minHandDetectionConfidence: 0.34,
-        minHandPresenceConfidence: 0.3,
-        minTrackingConfidence: 0.24,
+        ...optsBase,
       });
+    }
+  }
+
+  private async createRoiHandLandmarker(
+    vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>,
+  ): Promise<HandLandmarker | null> {
+    const optsBase = {
+      runningMode: 'IMAGE' as const,
+      numHands: 1,
+      minHandDetectionConfidence: 0.24,
+      minHandPresenceConfidence: 0.22,
+    };
+    try {
+      return await HandLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: HAND_MODEL_URL, delegate: 'GPU' },
+        ...optsBase,
+      });
+    } catch {
+      try {
+        return await HandLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: HAND_MODEL_URL, delegate: 'CPU' },
+          ...optsBase,
+        });
+      } catch {
+        return null;
+      }
     }
   }
 
   private prepareInferInput(
     video: HTMLVideoElement,
     priority: 'fps' | 'quality' = 'fps',
+    forceInfer = false,
   ): HTMLVideoElement | HTMLCanvasElement {
     const vw = video.videoWidth;
     const vh = video.videoHeight;
     if (vw <= 0 || vh <= 0) return video;
 
-    // 策略分离：实录视频（quality）使用 640px 清晰输入；实时摄像头（fps）优先保障 >=30 FPS 用 384px/448px
+    // 策略分离：
+    // - 离线二遍导出（forceInfer）：640px 最高精度
+    // - 实录视频预览（quality）：512px（提速 ~36% 像素，兼顾 6 手识别与 26–30 FPS）
+    // - 实时摄像头（fps）：默认 416px，过载自动回退 384px 保底 >=30 FPS
     const isMultiOrWide = vw > vh || this.trackedPersons.length >= 2;
-    const targetMaxDim =
-      priority === 'quality' ? 640 : isMultiOrWide ? 448 : INFER_DIM_SINGLE;
+    const targetMaxDim = forceInfer
+      ? 640
+      : priority === 'quality'
+        ? 512
+        : this.adaptiveIntervalBoostMs >= 16 && !isMultiOrWide
+          ? INFER_DIM_SINGLE_FAST
+          : INFER_DIM_SINGLE;
     const maxSide = Math.max(vw, vh);
-    const avgLuma = this.motion.getAverageLuma();
-    const needsLowLightBoost = avgLuma < 122;
-
-    if (maxSide <= targetMaxDim && !needsLowLightBoost) return video;
+    const profile = computeLowLightProfile(this.motion.getAverageLuma());
+    if (maxSide <= targetMaxDim && profile.cssFilter === 'none') return video;
 
     const scale = maxSide > targetMaxDim ? targetMaxDim / maxSide : 1;
     const tw = Math.max(128, Math.round(vw * scale));
@@ -316,18 +442,60 @@ export class VisionTracker {
       this.inferCanvas.height = th;
     }
 
-    // 暗光低快门增强：充分提亮并适度增对比与饱和（仅作用于喂给 AI 的离屏画布，原画质零改变！）
-    if (needsLowLightBoost) {
-      const darkness = Math.min(1, (122 - avgLuma) / 72);
-      const bright = (1.16 + darkness * 0.58).toFixed(2);
-      const contrast = (1.12 + darkness * 0.26).toFixed(2);
-      const saturate = (1.04 + darkness * 0.1).toFixed(2);
-      this.inferCtx.filter = `brightness(${bright}) contrast(${contrast}) saturate(${saturate})`;
-    } else {
-      this.inferCtx.filter = 'none';
-    }
+    // 仅在暗光环境下施加温和提亮（正常亮度为 'none'，零高光过曝、原画质零改变）
+    this.inferCtx.filter = profile.cssFilter;
     this.inferCtx.drawImage(video, 0, 0, tw, th);
     return this.inferCanvas;
+  }
+
+  /** 在单人模式下对缺失槽位执行 192×192 暗光锐化 ROI 局部放大二次精检 */
+  private runRoiHandRescue(
+    video: HTMLVideoElement,
+    center: Point2D,
+    mirror: boolean,
+    boxNormRatio: number,
+  ): { pts: Point2D[]; score: number } | null {
+    if (!this.roiHandLandmarker || video.videoWidth <= 0 || video.videoHeight <= 0) return null;
+    if (!this.roiCanvas) {
+      this.roiCanvas = document.createElement('canvas');
+      this.roiCanvas.width = ROI_SIZE;
+      this.roiCanvas.height = ROI_SIZE;
+      this.roiCtx = this.roiCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    const rCtx = this.roiCtx;
+    if (!rCtx || !this.roiCanvas) return null;
+
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    const crop = computeRoiCropBox(center, vw, vh, mirror, boxNormRatio);
+
+    rCtx.filter = 'none';
+    rCtx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, ROI_SIZE, ROI_SIZE);
+
+    const profile = computeLowLightProfile(this.motion.getAverageLuma());
+    try {
+      const imgData = rCtx.getImageData(0, 0, ROI_SIZE, ROI_SIZE);
+      const lut = buildGammaLut(profile.gamma);
+      applyLowLightSharpenRGBA(imgData.data, ROI_SIZE, ROI_SIZE, lut, profile.sharpen);
+      rCtx.putImageData(imgData, 0, 0);
+    } catch {
+      return null;
+    }
+
+    let roiRes;
+    try {
+      roiRes = this.roiHandLandmarker.detect(this.roiCanvas);
+    } catch {
+      return null;
+    }
+    const lms = roiRes.landmarks?.[0];
+    if (!lms || lms.length < 18) return null;
+    const score = roiRes.handedness?.[0]?.[0]?.score ?? 0.55;
+    if (score < 0.22) return null;
+
+    const mappedPts = lms.map((lm) => mapRoiPointToNormalized(lm, crop, vw, vh, mirror));
+    if (!isValidHandGeometry(mappedPts)) return null;
+    return { pts: mappedPts, score };
   }
 
   detect(video: HTMLVideoElement, nowMs: number, opts: TrackerOptions): TrackingFrame {
@@ -342,9 +510,9 @@ export class VisionTracker {
       };
     }
 
-    // 视频循环跳回开头时重置历史轨迹与护栏，避免尾帧旧人物残影污染新循环
+    // 视频循环跳回开头时重置历史轨迹与护栏（保留累计诊断计数器）
     if (this.lastVideoTime > 0 && video.currentTime < this.lastVideoTime - 0.15) {
-      this.resetTrackingState();
+      this.resetTrackingState(false);
     }
 
     // 每帧更新超轻量低分辨率帧差图（<0.3ms），供高速挥舞残影磁铁吸附
@@ -363,6 +531,11 @@ export class VisionTracker {
       if (leadSec > 0.002 && this.lastFrame.hands.length > 0) {
         const isMulti = this.lastCorridors.length >= 2;
         const predictedHands = this.lastFrame.hands.map((h) => {
+          // 低速/准静止手不做中间帧外推，彻底消除「推出去又拉回来」的锯齿抽动
+          const handSpeed = Math.hypot(h.vx ?? 0, h.vy);
+          if (handSpeed <= 0.45) {
+            return h;
+          }
           const predAnchor = predictPointWithDamping(h.anchor, h.vx ?? 0, h.vy, leadSec, 10);
           const predWrist = predictPointWithDamping(h.wrist, h.vx ?? 0, h.vy, leadSec, 10);
           const corr = this.lastCorridors.find((c) => c.personIndex === h.personIndex);
@@ -429,31 +602,33 @@ export class VisionTracker {
     let handResult;
     const inferStartMs = performance.now();
     try {
-      const inferInput = this.prepareInferInput(video, priority);
+      const inferInput = this.prepareInferInput(video, priority, Boolean(opts.forceInfer));
       // 单调递增时间戳，彻底防止离线分析或循环重播时触发 WASM timestamp mismatch
       const inferTs = Math.max(this.lastInferTsMs + 1, Math.round(nowMs));
       this.lastInferTsMs = inferTs;
 
       // 策略分离：
-      // - quality（实录视频/导出）：Pose 逐帧推理（poseStride=1），追求最高精度
-      // - fps（实时摄像头）：Pose 隔帧调度，优先死守实时 >=30 FPS
+      // - 离线二遍导出（forceInfer）：Pose Full 逐帧推理（poseStride=1）
+      // - 视频预览（quality）：15 Hz Pose Full（poseStride=2）+ 30 Hz HandLandmarker，兼顾高精度与 26–30 FPS
+      // - 实时摄像头（fps）：Pose 隔帧调度，死守 >=30 FPS
       this.inferTick += 1;
-      const poseStride =
-        priority === 'quality'
-          ? 1
+      const poseStride = opts.forceInfer
+        ? 1
+        : priority === 'quality'
+          ? 2
           : opts.framingMode === 'hands-only'
             ? 6
             : this.lastFraming === 'hands-only'
               ? 5
               : this.adaptiveIntervalBoostMs >= 16
-                ? 3
-                : 2;
+                ? 4
+                : 3;
       const shouldRunPose =
         opts.forceInfer ||
         !this.cachedPoseResult.landmarks ||
         this.cachedPoseResult.landmarks.length === 0 ||
         this.inferTick % poseStride === 0 ||
-        nowMs - this.lastPoseDetectMs >= (priority === 'quality' ? 40 : 140);
+        nowMs - this.lastPoseDetectMs >= (priority === 'quality' ? 75 : 150);
 
       if (shouldRunPose) {
         poseResult = this.poseLandmarker.detectForVideo(inferInput, inferTs);
@@ -463,9 +638,10 @@ export class VisionTracker {
 
       handResult = this.handLandmarker.detectForVideo(inferInput, inferTs);
 
-      // 仅在实时摄像头（fps）模式下激进自适应降频以保住 30+ FPS
+      // 记录主推理耗时供自适应降频与单人 ROI 预算判断
+      const costMs = performance.now() - inferStartMs;
+      this.lastInferCostMs = costMs;
       if (priority === 'fps') {
-        const costMs = performance.now() - inferStartMs;
         if (costMs > 30) {
           this.adaptiveIntervalBoostMs = Math.min(48, this.adaptiveIntervalBoostMs + 8);
         } else if (costMs > 20) {
@@ -503,7 +679,7 @@ export class VisionTracker {
       if (!isValidHandGeometry(pts)) continue;
 
       const score = handednessArr[i]?.[0]?.score ?? 0.5;
-      if (score < 0.34) continue;
+      if (score < 0.28) continue;
 
       mappedHandPts[i] = pts;
       const screenSide: 'Left' | 'Right' = pts[0].x < 0.5 ? 'Left' : 'Right';
@@ -641,15 +817,36 @@ export class VisionTracker {
     const allCenters = [...poseCenters, ...confirmedVirtuals.map((v) => v.center)];
     const allShoulderWidths = [...poseShoulderWidths, ...confirmedVirtuals.map((v) => v.shoulderWidth)];
 
-    const { assignedIds, updatedTracked } = assignStablePersonIds(
-      allCenters,
-      this.trackedPersons,
-      nowMs,
-      this.nextPersonIdRef,
-      0.28,
-      allShoulderWidths,
-    );
-    this.trackedPersons = updatedTracked;
+    let assignedIds: number[];
+    if (opts.maxPeople === 1) {
+      // 单人精追模式死锁唯一稳定 ID = 0，杜绝大范围横跳或灯光闪烁丢帧后派生 p1 导致 idChurn
+      assignedIds = poseCenters.length > 0 ? [0] : [];
+      if (poseCenters.length > 0) {
+        this.trackedPersons = [
+          {
+            stableId: 0,
+            center: poseCenters[0],
+            lastSeenMs: nowMs,
+            shoulderWidth: poseShoulderWidths[0],
+          },
+        ];
+      } else {
+        this.trackedPersons = this.trackedPersons.filter(
+          (tr) => tr.stableId === 0 && nowMs - tr.lastSeenMs <= 1500,
+        );
+      }
+    } else {
+      const idRes = assignStablePersonIds(
+        allCenters,
+        this.trackedPersons,
+        nowMs,
+        this.nextPersonIdRef,
+        0.28,
+        allShoulderWidths,
+      );
+      assignedIds = idRes.assignedIds;
+      this.trackedPersons = idRes.updatedTracked;
+    }
 
     const persons: PersonPose[] = filteredPoses.map((lmList, idx) => {
       const pts = lmList.map((lm) => mapPoint(lm, opts.mirror));
@@ -657,6 +854,24 @@ export class VisionTracker {
       const rightShoulder = isVisible(lmList[12], 0.24) ? pts[12] : undefined;
       const shoulderWidth =
         leftShoulder && rightShoulder ? Math.max(0.08, pointDist(leftShoulder, rightShoulder)) : 0.22;
+      const leftElbow = isVisible(lmList[13], 0.22) ? pts[13] : undefined;
+      const rightElbow = isVisible(lmList[14], 0.22) ? pts[14] : undefined;
+      const leftWrist = isVisible(lmList[15], MIN_POSE_VISIBILITY) ? pts[15] : undefined;
+      const rightWrist = isVisible(lmList[16], MIN_POSE_VISIBILITY) ? pts[16] : undefined;
+      const leftPinky = isVisible(lmList[17], 0.16) ? pts[17] : undefined;
+      const rightPinky = isVisible(lmList[18], 0.16) ? pts[18] : undefined;
+      const leftIndex = isVisible(lmList[19], 0.16) ? pts[19] : undefined;
+      const rightIndex = isVisible(lmList[20], 0.16) ? pts[20] : undefined;
+      const leftThumb = isVisible(lmList[21], 0.16) ? pts[21] : undefined;
+      const rightThumb = isVisible(lmList[22], 0.16) ? pts[22] : undefined;
+
+      const leftPalmRes = leftWrist
+        ? computePosePalmAnchor(leftWrist, leftPinky, leftIndex, leftThumb, leftElbow, shoulderWidth)
+        : undefined;
+      const rightPalmRes = rightWrist
+        ? computePosePalmAnchor(rightWrist, rightPinky, rightIndex, rightThumb, rightElbow, shoulderWidth)
+        : undefined;
+
       return {
         personIndex: assignedIds[idx],
         landmarks: pts,
@@ -664,10 +879,14 @@ export class VisionTracker {
         nose: isVisible(lmList[0], 0.25) ? pts[0] : undefined,
         leftShoulder,
         rightShoulder,
-        leftElbow: isVisible(lmList[13], 0.22) ? pts[13] : undefined,
-        rightElbow: isVisible(lmList[14], 0.22) ? pts[14] : undefined,
-        leftWrist: isVisible(lmList[15], MIN_POSE_VISIBILITY) ? pts[15] : undefined,
-        rightWrist: isVisible(lmList[16], MIN_POSE_VISIBILITY) ? pts[16] : undefined,
+        leftElbow,
+        rightElbow,
+        leftWrist,
+        rightWrist,
+        leftPalm: leftPalmRes?.palm,
+        rightPalm: rightPalmRes?.palm,
+        leftHandAngle: leftPalmRes?.angle,
+        rightHandAngle: rightPalmRes?.angle,
       };
     });
 
@@ -739,22 +958,12 @@ export class VisionTracker {
       if (!pts) continue;
 
       const rawWrist = pts[0];
-      const indexMcp = pts[5];
       const middleMcp = pts[9];
-      const pinkyMcp = pts[17];
-
-      const palmCenter: Point2D = {
-        x: (rawWrist.x + indexMcp.x + middleMcp.x + pinkyMcp.x) / 4,
-        y: (rawWrist.y + indexMcp.y + middleMcp.y + pinkyMcp.y) / 4,
-      };
       const rawAngle = Math.max(
         -0.85,
         Math.min(0.85, (Math.atan2(middleMcp.y - rawWrist.y, middleMcp.x - rawWrist.x) + Math.PI / 2) * 0.82),
       );
-      const rawAnchor: Point2D = clampToVisibleEdge({
-        x: palmCenter.x,
-        y: palmCenter.y - 0.012,
-      });
+      const rawAnchor: Point2D = clampToVisibleEdge(computeHandLandmarkAnchor(pts));
 
       const id = assign.slotId;
       if (usedScreenSlots.has(id)) continue;
@@ -807,9 +1016,17 @@ export class VisionTracker {
       );
       prev.seenStreak = isNewHand ? 1 : Math.min(20, prev.seenStreak + 1);
 
-      // One-Euro Filter 速度自适应平滑（静止稳、快挥紧咬手掌）
+      const stableAnchor = this.stabilizeAnchor(prev, rawAnchor, 'hand', dtSec, isNewHand);
+      // 融合轻量卡尔曼滤波 + One-Euro Filter（全向手拐点极速跟手 + 低速稳如磐石）
+      if (isNewHand || !prev.kalman.isInitialized()) {
+        prev.kalman.reset(stableAnchor.x, stableAnchor.y, 0, 0);
+      } else {
+        prev.kalman.predict(dtSec, true);
+      }
+      const kf = prev.kalman.update(stableAnchor.x, stableAnchor.y, 0.6);
+
       const wrist = prev.wristFilter.filter(rawWrist, nowMs);
-      const anchor = prev.anchorFilter.filter(rawAnchor, nowMs);
+      const anchor = prev.anchorFilter.filter(stableAnchor, nowMs);
       const angle = prev.angleFilter.filter(rawAngle, nowMs);
 
       const rawVx = (wrist.x - prev.wrist.x) / dtSec;
@@ -820,8 +1037,8 @@ export class VisionTracker {
       const clampedVy = Math.max(-5.5, Math.min(5.5, safeRawVy));
       const prevVx = Number.isFinite(prev.vx) ? prev.vx : 0;
       const prevVy = Number.isFinite(prev.vy) ? prev.vy : 0;
-      const vx = prev.lastSeenMs === nowMs ? clampedVx : prevVx * 0.35 + clampedVx * 0.65;
-      const vy = prev.lastSeenMs === nowMs ? clampedVy : prevVy * 0.35 + clampedVy * 0.65;
+      const vx = prev.lastSeenMs === nowMs ? clampedVx : (prevVx * 0.25 + clampedVx * 0.45 + kf.vx * 0.3);
+      const vy = prev.lastSeenMs === nowMs ? clampedVy : (prevVy * 0.2 + clampedVy * 0.45 + kf.vy * 0.35);
 
       // 出生确认防抖（拒识单帧幽灵杂点）：新出现的低置信度候选手至少连续 2 帧才弹出贴纸
       const confirmed = prev.seenStreak >= 2 || cand.hintScore >= 0.62 || Boolean(prevTracks.get(id));
@@ -875,29 +1092,429 @@ export class VisionTracker {
       });
     }
 
-    // 3) 护栏内 Pose 补齐：仅补充 HandLandmarker 暂时漏检且落在本人护栏内的举起手臂
+    // 2b.5) 异步触发轻量 ONNX 全向手检测并读取最新鲜的手框（主线程零等待）
+    let onnxBoxes: OnnxHandBox[] = [];
+    if (this.onnx.isReady()) {
+      const hasMissingSoloHand =
+        (opts.maxPeople === 1 || corridors.length <= 1) && hands.length < 2;
+      const onnxInterval = hasMissingSoloHand ? 36 : priority === 'quality' ? 45 : 65;
+      if (!opts.forceInfer) {
+        this.onnx.scheduleIfIdle(
+          video,
+          nowMs,
+          opts.mirror,
+          this.motion.getAverageLuma(),
+          onnxInterval,
+        );
+      }
+      onnxBoxes = this.onnx.getFreshBoxes(nowMs, video.currentTime, 200);
+    }
+
+    // 2c) 单人局部 ROI 放大二次精检（每帧最多 1 次轮转补检，专治暗光/低快门模糊/手侧边）
+    const isSingleRescueAllowed =
+      (opts.maxPeople === 1 || corridors.length <= 1) &&
+      this.roiHandLandmarker !== null &&
+      (Boolean(opts.forceInfer) || this.lastInferCostMs < 26);
+    if (isSingleRescueAllowed) {
+      const soloPerson = persons[0];
+      const soloPid = soloPerson?.personIndex ?? 0;
+      const soloCx =
+        soloPerson?.leftShoulder && soloPerson?.rightShoulder
+          ? (soloPerson.leftShoulder.x + soloPerson.rightShoulder.x) * 0.5
+          : soloPerson?.nose?.x ?? 0.5;
+      const soloSw = soloPerson?.shoulderWidth ?? 0.24;
+
+      const missingSlots: Array<{
+        slotSide: 'Left' | 'Right';
+        key: string;
+        center: Point2D;
+      }> = [];
+
+      const sideSpecs: Array<{
+        side: 'Left' | 'Right';
+        posePalm?: Point2D;
+        poseWrist?: Point2D;
+      }> = [
+        { side: 'Left', posePalm: soloPerson?.leftPalm, poseWrist: soloPerson?.leftWrist },
+        { side: 'Right', posePalm: soloPerson?.rightPalm, poseWrist: soloPerson?.rightWrist },
+      ];
+
+      // 将 Pose 左右手按屏幕 X 与 soloCx 对齐（防止翻掌/镜像反向）
+      const poseSideCandidates: Array<{ point: Point2D }> = [];
+      for (const sp of sideSpecs) {
+        const pt = sp.posePalm ?? sp.poseWrist;
+        if (pt && pt.x >= -0.06 && pt.x <= 1.06 && pt.y >= -0.06 && pt.y <= 1.06) {
+          poseSideCandidates.push({ point: pt });
+        }
+      }
+
+      for (const slotSide of ['Left', 'Right'] as const) {
+        const key = `p${soloPid}-${slotSide}`;
+        if (activeHandIds.has(key) || usedScreenSlots.has(key)) continue;
+
+        // 优先使用 ONNX 全向手框引导缺失槽位 ROI 裁剪，其次 Pose 手掌点，最后历史轨迹预测
+        const onnxHint = onnxBoxes.find((b) => {
+          const inSide = slotSide === 'Left' ? b.cx < soloCx : b.cx >= soloCx;
+          if (!inSide) return false;
+          if (Math.abs(b.cx - soloCx) > Math.max(0.32, soloSw * 1.65)) return false;
+          return !hands.some(
+            (h) => Math.hypot(h.anchor.x - b.cx, h.anchor.y - b.cy) < 0.085,
+          );
+        });
+        const poseHint = poseSideCandidates.find((c) =>
+          slotSide === 'Left' ? c.point.x < soloCx : c.point.x >= soloCx,
+        );
+        const rec = this.prevHands.get(key);
+        const recentTrack =
+          rec && nowMs - rec.lastSeenMs <= 460
+            ? predictPointWithDamping(rec.anchor, rec.vx, rec.vy, Math.min(0.12, (nowMs - rec.lastSeenMs) / 1000), 8, true)
+            : null;
+        const center = onnxHint ? { x: onnxHint.cx, y: onnxHint.cy } : (poseHint?.point ?? recentTrack);
+        if (center) {
+          missingSlots.push({ slotSide, key, center });
+        }
+      }
+
+      if (missingSlots.length > 0) {
+        // 统一每帧最多执行 1 次 ROI 救手，左右缺失槽轮转，绝不拖垮帧率
+        const ordered =
+          missingSlots.length === 1
+            ? missingSlots
+            : [missingSlots[this.roiTurnToggle % missingSlots.length]];
+        this.roiTurnToggle += 1;
+
+        for (let ci = 0; ci < ordered.length; ci++) {
+          const target = ordered[ci];
+          const boxRatio = Math.max(0.38, Math.min(0.5, soloSw * 1.65));
+          const rescued = this.runRoiHandRescue(video, target.center, opts.mirror, boxRatio);
+          if (!rescued) continue;
+
+          const pts = rescued.pts;
+          const rawWrist = pts[0];
+          const middleMcp = pts[9];
+
+          // 确认补检手掌落在对应半侧，不重复压在已有手掌上
+          const nearExisting = hands.some(
+            (h) => pointDist(h.wrist, rawWrist) < 0.085 || pointDist(h.anchor, rawWrist) < 0.085,
+          );
+          if (nearExisting) continue;
+          if (
+            (target.slotSide === 'Left' && rawWrist.x > soloCx + 0.08) ||
+            (target.slotSide === 'Right' && rawWrist.x < soloCx - 0.08)
+          ) {
+            continue;
+          }
+
+          const rawAngle = Math.max(
+            -0.85,
+            Math.min(0.85, (Math.atan2(middleMcp.y - rawWrist.y, middleMcp.x - rawWrist.x) + Math.PI / 2) * 0.82),
+          );
+          const rawAnchor = clampToVisibleEdge(computeHandLandmarkAnchor(pts));
+
+          const existing = this.prevHands.get(target.key);
+          const isNewRoi = !existing || nowMs - existing.lastSeenMs > 460;
+          const prev = this.getOrCreateRecord(
+            target.key,
+            soloPid,
+            target.slotSide,
+            rawWrist,
+            rawAnchor,
+            rawAngle,
+            opts.mappingMode,
+            yearIsLeft,
+            nowMs,
+          );
+          prev.seenStreak = isNewRoi ? 1 : Math.min(20, prev.seenStreak + 1);
+          const stableAnchor = this.stabilizeAnchor(prev, rawAnchor, 'roi', dtSec, isNewRoi);
+          if (isNewRoi || !prev.kalman.isInitialized()) {
+            prev.kalman.reset(stableAnchor.x, stableAnchor.y, 0, 0);
+          } else {
+            prev.kalman.predict(dtSec, true);
+          }
+          const kf = prev.kalman.update(stableAnchor.x, stableAnchor.y, 0.7);
+          const wrist = prev.wristFilter.filter(rawWrist, nowMs);
+          const anchor = prev.anchorFilter.filter(stableAnchor, nowMs);
+          const angle = prev.angleFilter.filter(rawAngle, nowMs);
+
+          const rawVx = (wrist.x - prev.wrist.x) / dtSec;
+          const rawVy = (wrist.y - prev.wrist.y) / dtSec;
+          const vx =
+            prev.lastSeenMs === nowMs
+              ? Math.max(-4.5, Math.min(4.5, Number.isFinite(rawVx) ? rawVx : 0))
+              : prev.vx * 0.25 + Math.max(-4.5, Math.min(4.5, Number.isFinite(rawVx) ? rawVx : 0)) * 0.45 + kf.vx * 0.3;
+          const vy =
+            prev.lastSeenMs === nowMs
+              ? Math.max(-5.5, Math.min(5.5, Number.isFinite(rawVy) ? rawVy : 0))
+              : prev.vy * 0.2 + Math.max(-5.5, Math.min(5.5, Number.isFinite(rawVy) ? rawVy : 0)) * 0.45 + kf.vy * 0.35;
+
+          const raised =
+            activeFraming === 'hands-only'
+              ? wrist.y < (prev.raised ? 0.98 : 0.95)
+              : soloPerson
+                ? isWristRaisedNormalized(
+                    target.slotSide === 'Left' ? soloPerson.leftShoulder : soloPerson.rightShoulder,
+                    target.slotSide === 'Left' ? soloPerson.leftElbow : soloPerson.rightElbow,
+                    wrist,
+                    soloPerson.shoulderWidth,
+                    prev.raised,
+                    activeFraming,
+                    Math.abs(vy),
+                  )
+                : wrist.y < (prev.raised ? 0.95 : 0.92);
+
+          const label = sideToLabel(target.slotSide, opts.mappingMode, yearIsLeft);
+          prev.wrist = wrist;
+          prev.anchor = anchor;
+          prev.angle = angle;
+          prev.vx = vx;
+          prev.vy = vy;
+          prev.lastSeenMs = nowMs;
+          prev.raised = raised;
+          prev.label = label;
+          prev.slotSide = target.slotSide;
+          prev.personIndex = soloPid;
+          activeHandIds.add(target.key);
+          usedScreenSlots.add(target.key);
+          this.roiRescueHits += 1;
+
+          hands.push({
+            id: target.key,
+            personIndex: soloPid,
+            anatomicalSide: target.slotSide,
+            label,
+            anchor,
+            wrist,
+            angle,
+            raised,
+            confidence: Math.max(0.58, rescued.score),
+            vx,
+            vy,
+            landmarks: pts,
+            timestamp: nowMs,
+          });
+        }
+      }
+    }
+
+    // 2d) ONNX 全向手框直接接力（专治重度暗光模糊、手背、侧手与厚衣遮挡）
+    if (onnxBoxes.length > 0) {
+      const soloPerson = persons[0];
+      const soloPid = soloPerson?.personIndex ?? 0;
+      const soloCx =
+        soloPerson?.leftShoulder && soloPerson?.rightShoulder
+          ? (soloPerson.leftShoulder.x + soloPerson.rightShoulder.x) * 0.5
+          : soloPerson?.nose?.x ?? 0.5;
+      const soloSw = soloPerson?.shoulderWidth ?? 0.24;
+      const allowSoloGuard = opts.maxPeople === 1 || corridors.length <= 1;
+
+      const sortedOnnx = [...onnxBoxes].sort((a, b) => b.score - a.score);
+      for (const box of sortedOnnx) {
+        // 避免与 MediaPipe 精密手掌或 ROI 救回手重叠
+        if (
+          hands.some(
+            (h) =>
+              Math.hypot(h.anchor.x - box.cx, h.anchor.y - box.cy) < 0.085 ||
+              Math.hypot(h.wrist.x - box.cx, h.wrist.y - box.cy) < 0.085,
+          )
+        ) {
+          continue;
+        }
+
+        let ownerPid = soloPid;
+        let ownerCx = soloCx;
+        let ownerPerson: PersonPose | undefined = soloPerson;
+
+        if (isMultiScene) {
+          const matchedCorr = corridors.find(
+            (c) => box.cx >= c.minX - 0.02 && box.cx <= c.maxX + 0.02,
+          );
+          if (!matchedCorr) continue;
+          ownerPid = matchedCorr.personIndex;
+          ownerCx = matchedCorr.cx;
+          ownerPerson = matchedCorr.pose;
+        } else if (allowSoloGuard && soloPerson) {
+          // 单人防背景室友假手护栏（如 06 右侧背身室友）
+          if (Math.abs(box.cx - soloCx) > Math.max(0.3, soloSw * 1.65)) {
+            continue;
+          }
+        }
+
+        const preferSide: 'Left' | 'Right' = box.cx < ownerCx ? 'Left' : 'Right';
+        const altSide: 'Left' | 'Right' = preferSide === 'Left' ? 'Right' : 'Left';
+        let slotSide: 'Left' | 'Right' = preferSide;
+        let key = `p${ownerPid}-${slotSide}`;
+        if (activeHandIds.has(key) || usedScreenSlots.has(key)) {
+          // 仅单人模式下允许靠中线模糊时回退占用另一空槽
+          if (!isMultiScene) {
+            const altKey = `p${ownerPid}-${altSide}`;
+            if (!activeHandIds.has(altKey) && !usedScreenSlots.has(altKey)) {
+              slotSide = altSide;
+              key = altKey;
+            } else {
+              continue;
+            }
+          } else {
+            continue;
+          }
+        }
+
+        const existing = this.prevHands.get(key);
+        const hasRecentTrack = Boolean(existing && nowMs - existing.lastSeenMs <= 520);
+        const nearPosePt =
+          ownerPerson &&
+          ((ownerPerson.leftPalm &&
+            Math.hypot(ownerPerson.leftPalm.x - box.cx, ownerPerson.leftPalm.y - box.cy) < 0.22) ||
+            (ownerPerson.rightPalm &&
+              Math.hypot(ownerPerson.rightPalm.x - box.cx, ownerPerson.rightPalm.y - box.cy) < 0.22) ||
+            (ownerPerson.leftWrist &&
+              Math.hypot(ownerPerson.leftWrist.x - box.cx, ownerPerson.leftWrist.y - box.cy) < 0.22) ||
+            (ownerPerson.rightWrist &&
+              Math.hypot(ownerPerson.rightWrist.x - box.cx, ownerPerson.rightWrist.y - box.cy) < 0.22));
+
+        // 已有轨迹/Pose 支撑时放宽至 0.24，全新孤立框要求 >= 0.34 防背景误检
+        const minScore = hasRecentTrack || nearPosePt ? 0.24 : 0.34;
+        if (box.score < minScore) continue;
+
+        const rawAnchor = clampToVisibleEdge(computeOnnxBoxAnchor(box));
+        const elbow = slotSide === 'Left' ? ownerPerson?.leftElbow : ownerPerson?.rightElbow;
+        let rawAngle = existing?.angle ?? 0;
+        if (elbow) {
+          const dx = rawAnchor.x - elbow.x;
+          const dy = rawAnchor.y - elbow.y;
+          rawAngle = Math.max(-0.78, Math.min(0.78, (Math.atan2(dy, dx) + Math.PI / 2) * 0.72));
+        }
+
+        const isNewOnnx = !existing || nowMs - existing.lastSeenMs > 460;
+        const prev = this.getOrCreateRecord(
+          key,
+          ownerPid,
+          slotSide,
+          rawAnchor,
+          rawAnchor,
+          rawAngle,
+          opts.mappingMode,
+          yearIsLeft,
+          nowMs,
+        );
+        prev.seenStreak = isNewOnnx ? 1 : Math.min(20, prev.seenStreak + 1);
+        const stableAnchor = this.stabilizeAnchor(prev, rawAnchor, 'onnx', dtSec, isNewOnnx);
+        if (isNewOnnx || !prev.kalman.isInitialized()) {
+          prev.kalman.reset(stableAnchor.x, stableAnchor.y, 0, 0);
+        } else {
+          prev.kalman.predict(dtSec, true);
+        }
+        const kf = prev.kalman.update(stableAnchor.x, stableAnchor.y, 0.85);
+        const wrist = prev.wristFilter.filter(stableAnchor, nowMs);
+        const anchor = prev.anchorFilter.filter(stableAnchor, nowMs);
+        const angle = prev.angleFilter.filter(rawAngle, nowMs);
+
+        const rawVx = (wrist.x - prev.wrist.x) / dtSec;
+        const rawVy = (wrist.y - prev.wrist.y) / dtSec;
+        const safeVx = Math.max(-4.5, Math.min(4.5, Number.isFinite(rawVx) ? rawVx : 0));
+        const safeVy = Math.max(-5.5, Math.min(5.5, Number.isFinite(rawVy) ? rawVy : 0));
+        const vx = prev.lastSeenMs === nowMs ? safeVx : prev.vx * 0.25 + safeVx * 0.45 + kf.vx * 0.3;
+        const vy = prev.lastSeenMs === nowMs ? safeVy : prev.vy * 0.2 + safeVy * 0.45 + kf.vy * 0.35;
+
+        const raised =
+          activeFraming === 'hands-only'
+            ? wrist.y < (prev.raised ? 0.98 : 0.95)
+            : ownerPerson
+              ? isWristRaisedNormalized(
+                  slotSide === 'Left' ? ownerPerson.leftShoulder : ownerPerson.rightShoulder,
+                  elbow,
+                  wrist,
+                  ownerPerson.shoulderWidth,
+                  prev.raised,
+                  activeFraming,
+                  Math.abs(vy),
+                )
+              : wrist.y < (prev.raised ? 0.95 : 0.92);
+
+        const label = sideToLabel(slotSide, opts.mappingMode, yearIsLeft);
+        prev.wrist = wrist;
+        prev.anchor = anchor;
+        prev.angle = angle;
+        prev.vx = vx;
+        prev.vy = vy;
+        prev.lastSeenMs = nowMs;
+        prev.raised = raised;
+        prev.label = label;
+        prev.slotSide = slotSide;
+        prev.personIndex = ownerPid;
+        activeHandIds.add(key);
+        usedScreenSlots.add(key);
+        this.onnxHandHits += 1;
+
+        hands.push({
+          id: key,
+          personIndex: ownerPid,
+          anatomicalSide: slotSide,
+          label,
+          anchor,
+          wrist,
+          angle,
+          raised,
+          confidence: Math.max(0.64, box.score),
+          vx,
+          vy,
+          timestamp: nowMs,
+        });
+      }
+    }
+
+    // 3) 护栏内 Pose 全向手掌补齐：直接利用手掌解剖点 (15–22) 的中心与倾角（正面/背面/侧边/模糊皆可用）
     for (const p of persons) {
       const corr = corridorById.get(p.personIndex);
-      const wristItems: Array<{ wrist?: Point2D; elbow?: Point2D; shoulder?: Point2D }> = [
-        { wrist: p.leftWrist, elbow: p.leftElbow, shoulder: p.leftShoulder },
-        { wrist: p.rightWrist, elbow: p.rightElbow, shoulder: p.rightShoulder },
+      const wristItems: Array<{
+        wrist?: Point2D;
+        palm?: Point2D;
+        handAngle?: number;
+        elbow?: Point2D;
+        shoulder?: Point2D;
+      }> = [
+        {
+          wrist: p.leftWrist,
+          palm: p.leftPalm,
+          handAngle: p.leftHandAngle,
+          elbow: p.leftElbow,
+          shoulder: p.leftShoulder,
+        },
+        {
+          wrist: p.rightWrist,
+          palm: p.rightPalm,
+          handAngle: p.rightHandAngle,
+          elbow: p.rightElbow,
+          shoulder: p.rightShoulder,
+        },
       ];
       const cx =
         p.leftShoulder && p.rightShoulder
           ? (p.leftShoulder.x + p.rightShoulder.x) * 0.5
           : p.nose?.x ?? 0.5;
 
-      for (const pair of wristItems) {
-        if (!pair.wrist) continue;
+      // 先过滤有效手腕；若双腕同时存在则按屏幕 X 严格分派左/右槽，避免靠胸前中线挥舞时撞槽漏手
+      const validItems = wristItems.filter((pair): pair is {
+        wrist: Point2D;
+        palm?: Point2D;
+        handAngle?: number;
+        elbow?: Point2D;
+        shoulder?: Point2D;
+      } => {
+        if (!pair.wrist) return false;
         const rawW = pair.wrist;
-        // 放宽边缘允许范围：手挥出半只到画面外时依然追踪并吸附在边缘
-        if (rawW.x < -0.08 || rawW.x > 1.08 || rawW.y < -0.08 || rawW.y > 1.08) continue;
-        // 多人硬护栏隔离：Pose 估出的手腕越过邻人边界时直接跳过，绝不跨人补手
+        if (rawW.x < -0.08 || rawW.x > 1.08 || rawW.y < -0.08 || rawW.y > 1.08) return false;
         if (isMultiScene && corr && (rawW.x < corr.minX - 0.03 || rawW.x > corr.maxX + 0.03)) {
-          continue;
+          return false;
         }
+        return true;
+      });
+      validItems.sort((a, b) => a.wrist.x - b.wrist.x);
 
-        const slotSide: 'Left' | 'Right' = rawW.x < cx ? 'Left' : 'Right';
+      for (let wi = 0; wi < validItems.length; wi++) {
+        const pair = validItems[wi];
+        const rawW = pair.wrist;
+        const slotSide: 'Left' | 'Right' =
+          validItems.length === 2 ? (wi === 0 ? 'Left' : 'Right') : rawW.x < cx ? 'Left' : 'Right';
         const key = `p${p.personIndex}-${slotSide}`;
         if (activeHandIds.has(key) || usedScreenSlots.has(key)) continue;
 
@@ -925,12 +1542,14 @@ export class VisionTracker {
           existing.outlierStreak = 0;
         }
 
-        const rawAnchor: Point2D = clampToVisibleEdge({
-          x: rawW.x,
-          y: rawW.y - Math.max(0.025, p.shoulderWidth * 0.14),
-        });
-        let rawAngle = 0;
-        if (pair.elbow) {
+        const rawAnchor: Point2D = clampToVisibleEdge(
+          pair.palm ?? {
+            x: rawW.x,
+            y: rawW.y - Math.max(0.025, p.shoulderWidth * 0.14),
+          },
+        );
+        let rawAngle = pair.handAngle ?? 0;
+        if (pair.handAngle === undefined && pair.elbow) {
           const dx = rawW.x - pair.elbow.x;
           const dy = rawW.y - pair.elbow.y;
           rawAngle = Math.max(-0.75, Math.min(0.75, (Math.atan2(dy, dx) + Math.PI / 2) * 0.72));
@@ -951,8 +1570,16 @@ export class VisionTracker {
         const isConfirmedPerson = Boolean(pair.shoulder);
         if (!isConfirmedPerson && prev.seenStreak < 2) continue;
 
+        const stableAnchor = this.stabilizeAnchor(prev, rawAnchor, 'pose', dtSec, isNewPose);
+        if (isNewPose || !prev.kalman.isInitialized()) {
+          prev.kalman.reset(stableAnchor.x, stableAnchor.y, 0, 0);
+        } else {
+          prev.kalman.predict(dtSec, true);
+        }
+        const kf = prev.kalman.update(stableAnchor.x, stableAnchor.y, 1.05);
+
         const w = prev.wristFilter.filter(rawW, nowMs);
-        const anchor = prev.anchorFilter.filter(rawAnchor, nowMs);
+        const anchor = prev.anchorFilter.filter(stableAnchor, nowMs);
         const angle = prev.angleFilter.filter(rawAngle, nowMs);
 
         const rawVx = (w.x - prev.wrist.x) / dtSec;
@@ -961,8 +1588,8 @@ export class VisionTracker {
         const safeRawVy = Number.isFinite(rawVy) ? rawVy : 0;
         const prevVx = Number.isFinite(prev.vx) ? prev.vx : 0;
         const prevVy = Number.isFinite(prev.vy) ? prev.vy : 0;
-        const vx = prevVx * 0.35 + Math.max(-4.5, Math.min(4.5, safeRawVx)) * 0.65;
-        const vy = prevVy * 0.35 + Math.max(-5.5, Math.min(5.5, safeRawVy)) * 0.65;
+        const vx = prevVx * 0.25 + Math.max(-4.5, Math.min(4.5, safeRawVx)) * 0.45 + kf.vx * 0.3;
+        const vy = prevVy * 0.2 + Math.max(-5.5, Math.min(5.5, safeRawVy)) * 0.45 + kf.vy * 0.35;
 
         const raised =
           isWristRaisedNormalized(
@@ -991,6 +1618,7 @@ export class VisionTracker {
         prev.personIndex = p.personIndex;
         activeHandIds.add(key);
         usedScreenSlots.add(key);
+        if (pair.palm) this.posePalmHits += 1;
 
         hands.push({
           id: key,
@@ -1001,7 +1629,7 @@ export class VisionTracker {
           wrist: w,
           angle,
           raised: prev.raised,
-          confidence: 0.72,
+          confidence: pair.palm ? 0.78 : 0.72,
           vx,
           vy,
           timestamp: nowMs,
@@ -1108,7 +1736,13 @@ export class VisionTracker {
           if (mc.energy > 0.14) {
             rec.lastMotionHitMs = nowMs;
           }
-          // 同步推进 One-Euro 滤波器状态，确保模型恢复检出时不会把贴纸往回拉
+          // 同步推进卡尔曼与 One-Euro 滤波器状态，确保模型恢复检出时不会把贴纸往回拉
+          if (rec.kalman.isInitialized()) {
+            rec.kalman.predict(dtStep, true);
+            const kfM = rec.kalman.update(predAnchor.x, predAnchor.y, 1.75);
+            predVx = predVx * 0.65 + kfM.vx * 0.35;
+            predVy = predVy * 0.6 + kfM.vy * 0.4;
+          }
           rec.anchorFilter.filter(predAnchor, nowMs);
           rec.wristFilter.filter(predWrist, nowMs);
           rec.anchor = predAnchor;
@@ -1171,6 +1805,54 @@ export class VisionTracker {
     return frame;
   }
 
+  /**
+   * 跨源切换平滑偏置吸收 + 低速微颤死区：
+   * - 在 Hand / ROI / ONNX / Pose 之间切换时，低速状态下吸收新旧中心点的瞬时静态差，杜绝阶跃跳动；
+   * - 偏置随时间指数衰减归零（约 220ms），始终平滑回到真实手掌中心；
+   * - 再经 applyLowSpeedDeadzone 锁死低速像素微抖，高速挥舞 100% 零延迟直通。
+   */
+  private stabilizeAnchor(
+    rec: PrevHandRecord,
+    rawAnchor: Point2D,
+    source: PrevHandRecord['lastSource'],
+    dtSec: number,
+    isNew: boolean,
+  ): Point2D {
+    if (isNew) {
+      rec.sourceOffsetX = 0;
+      rec.sourceOffsetY = 0;
+      rec.lastSource = source;
+      return rawAnchor;
+    }
+
+    const decay = Math.exp(-9 * Math.max(0.004, Math.min(0.15, dtSec)));
+    rec.sourceOffsetX *= decay;
+    rec.sourceOffsetY *= decay;
+
+    const speedNorm = Math.hypot(rec.vx, rec.vy);
+    if (source !== rec.lastSource && speedNorm < 1.1) {
+      const dx = rec.anchor.x - rawAnchor.x;
+      const dy = rec.anchor.y - rawAnchor.y;
+      if (Math.hypot(dx, dy) <= 0.095) {
+        rec.sourceOffsetX += dx;
+        rec.sourceOffsetY += dy;
+        const mag = Math.hypot(rec.sourceOffsetX, rec.sourceOffsetY);
+        if (mag > 0.095) {
+          const s = 0.095 / mag;
+          rec.sourceOffsetX *= s;
+          rec.sourceOffsetY *= s;
+        }
+      }
+    }
+    rec.lastSource = source;
+
+    const aligned = clampToVisibleEdge({
+      x: rawAnchor.x + rec.sourceOffsetX,
+      y: rawAnchor.y + rec.sourceOffsetY,
+    });
+    return applyLowSpeedDeadzone(rec.anchor, aligned, speedNorm);
+  }
+
   private getOrCreateRecord(
     id: string,
     personIndex: number,
@@ -1198,9 +1880,13 @@ export class VisionTracker {
         label: sideToLabel(slotSide, mappingMode, yearIsLeft),
         slotSide,
         personIndex,
-        wristFilter: new OneEuroFilter2D(0.95, 0.08, 3.2, 0.85, 1.5),
-        anchorFilter: new OneEuroFilter2D(0.85, 0.07, 3.0, 0.82, 1.5),
-        angleFilter: new OneEuroFilter1D(2.2, 0.2, 1.2),
+        lastSource: 'hand',
+        sourceOffsetX: 0,
+        sourceOffsetY: 0,
+        wristFilter: new OneEuroFilter2D(0.65, 0.14, 1.1, 1.45, 1.2),
+        anchorFilter: new OneEuroFilter2D(0.55, 0.14, 0.95, 1.45, 1.2),
+        angleFilter: new OneEuroFilter1D(1.0, 0.25, 1.0),
+        kalman: new HandKalman2D(1.8, 8.5, 0.0012, 0.0009),
         sideVoter: new SideVoter(5),
       };
       this.prevHands.set(id, rec);
@@ -1219,8 +1905,15 @@ export class VisionTracker {
     } catch {
       // 忽略释放异常
     }
+    try {
+      this.roiHandLandmarker?.close();
+    } catch {
+      // 忽略释放异常
+    }
+    this.onnx.dispose();
     this.poseLandmarker = null;
     this.handLandmarker = null;
+    this.roiHandLandmarker = null;
     this.ready = false;
     this.prevHands.clear();
     this.trackedPersons = [];

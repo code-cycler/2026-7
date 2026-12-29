@@ -663,21 +663,13 @@ export class SceneRenderer {
     lowFx: boolean,
   ): void {
     const activeIds = new Set<string>();
-    // 速度自适应跟手系数（上下优先）：
-    // X 轴稳如磐石抑制左右乱飘；Y 轴极速吸附跟住上下挥舞
+    // 统计去重后的人物数量（用于多人贴纸缩放与徽章）
     const uniquePersonIds = new Set<number>();
     for (const p of frame.persons) uniquePersonIds.add(p.personIndex);
     for (const h of frame.hands) uniquePersonIds.add(h.personIndex);
     const peopleCount = Math.max(1, uniquePersonIds.size);
 
-    const xSmoothRate = 1 - Math.exp(-16 * dt);
-    const baseYRate =
-      peopleCount === 1
-        ? 62 + Math.min(55, intensity * 55)
-        : 48 + Math.min(40, intensity * 40);
-    const ySmoothRate = 1 - Math.exp(-baseYRate * dt);
-    const angleSmoothRate = 1 - Math.exp(-26 * dt);
-    const scaleSmoothRate = 1 - Math.exp(-26 * dt);
+    const scaleSmoothRate = 1 - Math.exp(-20 * dt);
 
     for (const h of frame.hands) {
       activeIds.add(h.id);
@@ -689,14 +681,38 @@ export class SceneRenderer {
       const shoulderFactor = person
         ? Math.max(0.82, Math.min(1.16, 0.78 + person.shoulderWidth * 0.52))
         : 1.0;
-      // 挥舞速度越快，贴纸带一点弹性拉伸缩放与速度微倾
-      const speedBoost = Math.min(0.18, Math.abs(h.vy) * 0.045);
+
+      // 速度自适应跟手系数：低速稳如磐石锁死微颤，中高速挥舞瞬间拉满跟手响应
+      const handSpeed = Math.hypot(h.vx ?? 0, h.vy);
+      const speedT = Math.max(0, Math.min(1, (handSpeed - 0.25) / 1.1));
+      const xRate = 8.5 + speedT * 14;
+      const yRate =
+        (peopleCount === 1 ? 10.5 : 9.5) +
+        speedT * (peopleCount === 1 ? 58 : 44) +
+        Math.min(28, intensity * 28);
+      let xSmoothRate = 1 - Math.exp(-xRate * dt);
+      let ySmoothRate = 1 - Math.exp(-yRate * dt);
+      const angleSmoothRate = 1 - Math.exp(-(10 + speedT * 18) * dt);
+
+      // 弹性缩放与动态速度倾角仅在中高速挥舞时起效，低速静止不随速度噪声晃动
+      const absVy = Math.abs(h.vy);
+      const moveFactor = Math.max(0, absVy - 0.45);
+      const speedBoost = Math.min(0.18, moveFactor * 0.05);
       const targetScale = h.raised ? (1 + intensity * 0.14 + speedBoost) * shoulderFactor : 0;
-      const dynamicTilt = Math.max(-0.26, Math.min(0.26, (h.anatomicalSide === 'Left' ? 1 : -1) * h.vy * 0.06));
+      const dynamicTilt = Math.max(
+        -0.26,
+        Math.min(0.26, (h.anatomicalSide === 'Left' ? 1 : -1) * Math.sign(h.vy) * moveFactor * 0.068),
+      );
       const targetAngle = h.angle + dynamicTilt;
 
       const existing = this.stickers.get(h.id);
       if (existing && Number.isFinite(tx) && Number.isFinite(ty)) {
+        // 像素级微动死区：低速下位移 < 3.5px 时大幅抑制跟随，彻底消除肉眼可见的 1–3px 颤动
+        const pxDist = Math.hypot(tx - existing.x, ty - existing.y);
+        if (handSpeed < 0.35 && pxDist < 3.5) {
+          xSmoothRate *= 0.22;
+          ySmoothRate *= 0.22;
+        }
         existing.x += (tx - existing.x) * xSmoothRate;
         existing.y += (ty - existing.y) * ySmoothRate;
         existing.angle += (targetAngle - existing.angle) * angleSmoothRate;

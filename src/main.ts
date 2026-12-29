@@ -23,7 +23,8 @@ import { WaveDetector } from './utils/waveDetector.ts';
 import { DemoTracker } from './vision/demoTracker.ts';
 import { VisionTracker } from './vision/tracker.ts';
 
-const SETTINGS_KEY = 'six-seven-settings-v3';
+const SETTINGS_KEY = 'six-seven-settings-v4';
+const PREV_SETTINGS_KEY = 'six-seven-settings-v3';
 
 const DEFAULT_SETTINGS: AppSettings = {
   themeId: 'cyber-lime',
@@ -38,7 +39,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   showSkeleton: false, // 默认隐藏肢体框架，画面更干净突出 6/7 贴纸
   showTrails: true,
   showRhythmHud: true,
-  maxPeople: 0, // 0 = 不限（自适应多人）
+  maxPeople: 1, // 默认：单人精追模式（菜单可一键切 2人 / 3人 / 6人 / 不限）
   soundEnabled: false,
   hideUi: false,
   simulateMode: 'auto',
@@ -50,9 +51,23 @@ const DEFAULT_SETTINGS: AppSettings = {
 function loadSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
-    if (!raw) return { ...DEFAULT_SETTINGS };
-    const parsed = JSON.parse(raw) as Partial<AppSettings>;
-    return { ...DEFAULT_SETTINGS, ...parsed, hideUi: false, simulateMode: 'auto' };
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<AppSettings>;
+      return { ...DEFAULT_SETTINGS, ...parsed, hideUi: false, simulateMode: 'auto' };
+    }
+    // 平滑迁移旧版样式偏好，但 maxPeople 升级为新默认「1 人精追模式」
+    const prevRaw = localStorage.getItem(PREV_SETTINGS_KEY);
+    if (prevRaw) {
+      const prev = JSON.parse(prevRaw) as Partial<AppSettings>;
+      return {
+        ...DEFAULT_SETTINGS,
+        ...prev,
+        maxPeople: 1,
+        hideUi: false,
+        simulateMode: 'auto',
+      };
+    }
+    return { ...DEFAULT_SETTINGS };
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
@@ -218,7 +233,7 @@ function createAppMarkup(t: Translations): string {
               <div class="chip-grid">
                 <button class="chip-btn" data-people="1" type="button">1${t.peopleUnit}</button>
                 <button class="chip-btn" data-people="2" type="button">2${t.peopleUnit}</button>
-                <button class="chip-btn" data-people="4" type="button">4${t.peopleUnit}</button>
+                <button class="chip-btn" data-people="3" type="button">3${t.peopleUnit}</button>
                 <button class="chip-btn" data-people="6" type="button">6${t.peopleUnit}</button>
                 <button class="chip-btn" data-people="0" type="button">${t.peopleUnlimited}</button>
               </div>
@@ -359,6 +374,9 @@ class SixSevenApp {
   private dbgMaxHands = 0;
   private dbgLastStatus = '';
   private dbgLastFraming = '';
+  private dbgPrevAnchors = new Map<string, { x: number; y: number }>();
+  private dbgLowSpeedJitterSum = 0;
+  private dbgLowSpeedJitterCount = 0;
   private dbgLastExport: Record<string, unknown> | null = null;
   private cachedPalette = resolvePalette(
     DEFAULT_SETTINGS.themeId,
@@ -1454,6 +1472,7 @@ class SixSevenApp {
         return;
       }
       const virtMs = baseWallMs + Math.round(tSec * 1000);
+      await this.vision.awaitOnnxForOffline(this.video, virtMs, this.settings.mirror);
       const tracked = this.vision.detect(this.video, virtMs, {
         maxPeople: this.settings.maxPeople,
         mirror: this.settings.mirror,
@@ -2034,6 +2053,9 @@ class SixSevenApp {
     this.dbgMaxHands = 0;
     this.dbgLastStatus = '';
     this.dbgLastFraming = '';
+    this.dbgPrevAnchors.clear();
+    this.dbgLowSpeedJitterSum = 0;
+    this.dbgLowSpeedJitterCount = 0;
   }
 
   private recordDebugFrame(frame: TrackingFrame): void {
@@ -2053,7 +2075,26 @@ class SixSevenApp {
     this.dbgLastStatus = frame.status;
     this.dbgLastFraming = frame.framing ?? '';
 
-    if (frame.persons.length <= 1) {
+    // 统计低速帧（speedNorm < 0.45）相邻帧锚点抖动均值
+    const seenIdsNow = new Set<string>();
+    for (const h of frame.hands) {
+      seenIdsNow.add(h.id);
+      const prevPt = this.dbgPrevAnchors.get(h.id);
+      const spd = Math.hypot(h.vx ?? 0, h.vy);
+      if (prevPt && spd < 0.45 && Number.isFinite(h.anchor.x) && Number.isFinite(h.anchor.y)) {
+        const d = Math.hypot(h.anchor.x - prevPt.x, h.anchor.y - prevPt.y);
+        if (d < 0.15) {
+          this.dbgLowSpeedJitterSum += d;
+          this.dbgLowSpeedJitterCount += 1;
+        }
+      }
+      this.dbgPrevAnchors.set(h.id, { x: h.anchor.x, y: h.anchor.y });
+    }
+    for (const k of this.dbgPrevAnchors.keys()) {
+      if (!seenIdsNow.has(k)) this.dbgPrevAnchors.delete(k);
+    }
+
+    if (pCount <= 1) {
       if (hCount > 2) this.dbgSinglePersonOver2Frames += 1;
       if (hCount > 0) {
         const sortedIds = frame.hands.map((h) => h.id).sort().join(',');
@@ -2102,8 +2143,10 @@ class SixSevenApp {
   }
 
   private buildDebugReport(): Record<string, unknown> {
+    const diag = this.vision.getDiagnostics();
     return {
       mode: this.mode,
+      maxPeopleSetting: this.settings.maxPeople,
       frames: this.dbgFrames,
       framesWithHands: this.dbgFramesWithHands,
       framesWith2PlusHands: this.dbgFramesWith2PlusHands,
@@ -2114,6 +2157,16 @@ class SixSevenApp {
       crossPersonOrderViolations: this.dbgCrossPersonOrderViolations,
       sameLabelPerPersonViolations: this.dbgSameLabelPerPersonViolations,
       idChurnCount: this.dbgIdChurnCount,
+      roiRescueHits: diag.roiRescueHits,
+      posePalmHits: diag.posePalmHits,
+      onnxHandHits: diag.onnxHandHits,
+      onnxReady: diag.onnxReady,
+      onnxProvider: diag.onnxProvider,
+      onnxAvgInferMs: diag.onnxAvgInferMs,
+      lowSpeedJitterMilli:
+        this.dbgLowSpeedJitterCount > 0
+          ? Number(((this.dbgLowSpeedJitterSum / this.dbgLowSpeedJitterCount) * 1000).toFixed(2))
+          : 0,
       lastSingleHandIds: this.dbgLastSingleHandIds,
       avgFps: Number(this.smoothRenderFps.toFixed(1)),
       maxPeople: this.dbgMaxPeople,

@@ -59,6 +59,10 @@ export interface PersonPose {
   nose?: Point2D;
   leftWrist?: Point2D;
   rightWrist?: Point2D;
+  leftPalm?: Point2D;
+  rightPalm?: Point2D;
+  leftHandAngle?: number;
+  rightHandAngle?: number;
   leftShoulder?: Point2D;
   rightShoulder?: Point2D;
   leftElbow?: Point2D;

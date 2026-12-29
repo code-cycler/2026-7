@@ -13,8 +13,8 @@ export interface MotionCentroidResult {
   energy: number;
 }
 
-const GRID_W = 64;
-const GRID_H = 80;
+const GRID_W = 80;
+const GRID_H = 96;
 const TOTAL_PIXELS = GRID_W * GRID_H;
 
 /**
@@ -58,7 +58,7 @@ export function computeLeadingEdgeCentroid(
   const area = Math.max(1, (x1 - x0 + 1) * (y1 - y0 + 1));
   const activeRatio = activePixels / area;
   // 放宽暗光低对比度门限，保留弱光模糊手影信号
-  if (activePixels < 4 || activeRatio < 0.01 || sumW < 1400) return null;
+  if (activePixels < 4 || activeRatio < 0.008 || sumW < 900) return null;
 
   const baseXGrid = sumX / sumW;
   const baseYGrid = sumY / sumW;
@@ -66,14 +66,14 @@ export function computeLeadingEdgeCentroid(
   let finalYGrid = baseYGrid;
 
   // 方向感知前缘加权：根治低快门长拖尾滞后半拍
-  if (Math.abs(velocityY) > 0.35) {
+  if (Math.abs(velocityY) > 0.3) {
     const dirY = Math.sign(velocityY);
     let edgeSumW = 0;
     let edgeSumX = 0;
     let edgeSumY = 0;
     for (let y = y0; y <= y1; y++) {
       const ahead = (y - baseYGrid) * dirY >= 0;
-      const dirMult = ahead ? 2.8 : 0.3;
+      const dirMult = ahead ? 3.0 : 0.25;
       const rowOffset = y * gridW;
       for (let x = x0; x <= x1; x++) {
         const v = diff[rowOffset + x];
@@ -178,7 +178,7 @@ export class MotionTracker {
       const diff = this.diffMap;
       let activeCount = 0;
   // 暗光低快门下进一步放宽差分阈值，保留弱对比暗部模糊运动信号
-  const diffThresh = this.avgLuma < 72 ? 8 : this.avgLuma < 110 ? 11 : 15;
+  const diffThresh = this.avgLuma < 72 ? 6 : this.avgLuma < 115 ? 9 : 13;
       for (let i = 0; i < TOTAL_PIXELS; i++) {
         const d = Math.abs(curr[i] - prev[i]);
         if (d > diffThresh) {

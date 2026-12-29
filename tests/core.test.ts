@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { test } from 'node:test';
 import { DICTIONARIES, getTranslations } from '../src/i18n.ts';
 import { computeVideoRect } from '../src/render/renderer.ts';
@@ -6,15 +7,34 @@ import { computeClockSnapshot, formatDurationCompact } from '../src/utils/time.t
 import { computeExportCanvasSize, interpolateTrackingFrames } from '../src/utils/recorder.ts';
 import { WaveDetector, computeRhythmGrade } from '../src/utils/waveDetector.ts';
 import { computeLeadingEdgeCentroid } from '../src/vision/motionTracker.ts';
+import {
+  applyLowLightSharpenRGBA,
+  buildGammaLut,
+  computeLowLightProfile,
+  computeRoiCropBox,
+  mapRoiPointToNormalized,
+} from '../src/vision/lowLightEnhance.ts';
+import {
+  nmsHandBoxes,
+  parseYoloxPostOutput,
+  rgbaToYoloxBgrFloat32,
+  type OnnxHandBox,
+} from '../src/vision/onnxHandDetector.ts';
 import { sideToLabel } from '../src/vision/tracker.ts';
 import {
+  HandKalman2D,
   OneEuroFilter1D,
+  OneEuroFilter2D,
   SideVoter,
+  applyLowSpeedDeadzone,
   assignStablePersonIds,
   associateHandsToCorridors,
   associateHandsWithoutPose,
   clampToVisibleEdge,
+  computeHandLandmarkAnchor,
+  computeOnnxBoxAnchor,
   computePersonCorridors,
+  computePosePalmAnchor,
   dedupeHandsSpatial,
   dedupeRawHandCandidates,
   detectFramingMode,
@@ -779,4 +799,254 @@ test('isOutlierJump and predictPointWithDamping support large solo vertical swin
   const pred = predictPointWithDamping({ x: 0.5, y: 0.6 }, 3.0, -5.0, 0.04, 8, true);
   assert.ok(0.6 - pred.y > 0.1, `Expected large vertical step > 0.10, got ${0.6 - pred.y}`);
   assert.ok(Math.abs(pred.x - 0.5) <= 0.0251, `Expected tight horizontal clamp <= 0.025, got ${pred.x - 0.5}`);
+});
+
+test('isValidHandGeometry accepts side-profile hands while rejecting tiny noise and 1D lines', () => {
+  // 1) 正面张开手掌
+  const frontHand = Array.from({ length: 21 }, (_, i) => ({
+    x: 0.5 + ((i % 5) - 2) * 0.015,
+    y: 0.6 - Math.floor(i / 5) * 0.028,
+  }));
+  frontHand[0] = { x: 0.5, y: 0.65 };
+  frontHand[5] = { x: 0.46, y: 0.56 };
+  frontHand[9] = { x: 0.5, y: 0.55 };
+  frontHand[17] = { x: 0.54, y: 0.57 };
+  assert.equal(isValidHandGeometry(frontHand), true);
+
+  // 2) 侧手 / 刀手：食指根到小指根投影极窄（palmWidth = 0.008），但指尖向上延伸 > 1.08 * palmLen
+  const sideHand = Array.from({ length: 21 }, () => ({ x: 0.5, y: 0.55 }));
+  sideHand[0] = { x: 0.5, y: 0.65 };
+  sideHand[5] = { x: 0.496, y: 0.56 };
+  sideHand[9] = { x: 0.5, y: 0.55 };
+  sideHand[17] = { x: 0.504, y: 0.56 };
+  sideHand[8] = { x: 0.512, y: 0.44 };
+  sideHand[12] = { x: 0.51, y: 0.42 };
+  sideHand[20] = { x: 0.495, y: 0.48 };
+  assert.equal(isValidHandGeometry(sideHand), true);
+
+  // 3) 极小噪点必须拒识
+  const tinyNoise = Array.from({ length: 21 }, (_, i) => ({
+    x: 0.5 + (i % 3) * 0.002,
+    y: 0.5 + Math.floor(i / 3) * 0.002,
+  }));
+  assert.equal(isValidHandGeometry(tinyNoise), false);
+
+  // 4) 退化 1D 直线必须拒识（minSpan < 0.008）
+  const lineArtifact = Array.from({ length: 21 }, (_, i) => ({
+    x: 0.5,
+    y: 0.65 - i * 0.01,
+  }));
+  assert.equal(isValidHandGeometry(lineArtifact), false);
+});
+
+test('computePosePalmAnchor computes anatomical palm center and falls back to elbow extrapolation', () => {
+  const withHandPts = computePosePalmAnchor(
+    { x: 0.4, y: 0.6 },
+    { x: 0.36, y: 0.5 },
+    { x: 0.42, y: 0.48 },
+    { x: 0.44, y: 0.55 },
+    { x: 0.4, y: 0.78 },
+    0.24,
+  );
+  assert.ok(withHandPts.palm.y < 0.56 && withHandPts.palm.y > 0.5);
+  assert.ok(Number.isFinite(withHandPts.angle) && Math.abs(withHandPts.angle) <= 0.85);
+
+  const elbowFallback = computePosePalmAnchor(
+    { x: 0.6, y: 0.5 },
+    undefined,
+    undefined,
+    undefined,
+    { x: 0.5, y: 0.7 },
+    0.24,
+  );
+  assert.ok(elbowFallback.palm.x > 0.6 && elbowFallback.palm.y < 0.5);
+  assert.ok(elbowFallback.angle > 0, 'Tilting right from elbow should produce positive angle');
+});
+
+test('HandKalman2D tracks fast vertical reversal smoothly and coasts without NaN', () => {
+  const kf = new HandKalman2D();
+  // 向上快速移动
+  for (let i = 0; i < 6; i++) {
+    if (i > 0) kf.predict(0.033, true);
+    kf.update(0.4, 0.7 - i * 0.05, 0.6);
+  }
+  const coast = kf.predict(0.033, true);
+  assert.ok(coast.y < 0.45 && coast.vy < -0.5, `Expected upward coasting velocity, got vy=${coast.vy}`);
+
+  // 拐点骤然反向向下
+  const rev = kf.update(0.4, 0.56, 0.6);
+  assert.ok(Number.isFinite(rev.x) && Number.isFinite(rev.y) && Number.isFinite(rev.vy));
+  const rev2 = kf.predict(0.033, true);
+  assert.ok(rev2.y > 0.48);
+
+  // 异常 NaN 观测不污染状态
+  const safe = kf.update(Number.NaN, Number.NaN, 1.0);
+  assert.ok(Number.isFinite(safe.x) && Number.isFinite(safe.y) && Number.isFinite(safe.vy));
+});
+
+test('computeLowLightProfile avoids overexposing bright scenes while keeping ROI boost active', () => {
+  const bright = computeLowLightProfile(165);
+  const indoor = computeLowLightProfile(100);
+  const dark = computeLowLightProfile(45);
+  // 正常光照不触发全图 CSS 滤镜过曝，但 ROI 局部 Gamma 与锐化保持开启
+  assert.equal(bright.cssFilter, 'none');
+  assert.ok(bright.gamma < 0.9 && bright.sharpen >= 0.2);
+  // 暗光下逐步增强全图提亮与 ROI 锐化
+  assert.ok(indoor.brightness > bright.brightness && dark.brightness > indoor.brightness);
+  assert.ok(dark.gamma < indoor.gamma && indoor.gamma < bright.gamma);
+  assert.ok(dark.sharpen > indoor.sharpen);
+  assert.match(dark.cssFilter, /^brightness\(.+\) contrast\(.+\) saturate\(.+\)$/);
+});
+
+test('applyLowLightSharpenRGBA brightens dark pixels and stays clamped within 0..255', () => {
+  const w = 4;
+  const h = 4;
+  const data = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    data[i * 4] = i % 2 === 0 ? 40 : 250;
+    data[i * 4 + 1] = 40;
+    data[i * 4 + 2] = 40;
+    data[i * 4 + 3] = 255;
+  }
+  const lut = buildGammaLut(0.6);
+  applyLowLightSharpenRGBA(data, w, h, lut, 0.5);
+  // 边缘像素（下标 0）直接经过 Gamma 提亮，应明显大于 40
+  assert.ok(data[0] > 70, `Expected gamma-lifted pixel > 70, got ${data[0]}`);
+  // 所有通道值保持在合法 0..255
+  for (let i = 0; i < data.length; i++) {
+    assert.ok(data[i] >= 0 && data[i] <= 255);
+  }
+  // Alpha 不变
+  assert.equal(data[3], 255);
+});
+
+test('computeRoiCropBox and mapRoiPointToNormalized round-trip accurately for mirror on and off', () => {
+  const vw = 720;
+  const vh = 1280;
+  for (const mirror of [true, false]) {
+    const screenPt = { x: 0.34, y: 0.42 };
+    const crop = computeRoiCropBox(screenPt, vw, vh, mirror, 0.4);
+    assert.equal(crop.sw, crop.sh);
+    // 屏幕目标点在未镜像原视频 ROI 中的归一化坐标应约为 (0.5, 0.5)
+    const mapped = mapRoiPointToNormalized({ x: 0.5, y: 0.5 }, crop, vw, vh, mirror);
+    assert.ok(
+      Math.abs(mapped.x - screenPt.x) < 0.005,
+      `mirror=${mirror}: expected x≈${screenPt.x}, got ${mapped.x}`,
+    );
+    assert.ok(
+      Math.abs(mapped.y - screenPt.y) < 0.005,
+      `mirror=${mirror}: expected y≈${screenPt.y}, got ${mapped.y}`,
+    );
+  }
+});
+
+test('rgbaToYoloxBgrFloat32 converts RGBA to BGR NCHW float32 in 0..255 range', () => {
+  // 2x1 像素：左红 (255,10,20,255)，右蓝 (5,30,240,255)
+  const rgba = new Uint8ClampedArray([255, 10, 20, 255, 5, 30, 240, 255]);
+  const out = rgbaToYoloxBgrFloat32(rgba, 2, 1);
+  assert.equal(out.length, 6);
+  // B 通道
+  assert.equal(out[0], 20);
+  assert.equal(out[1], 240);
+  // G 通道
+  assert.equal(out[2], 10);
+  assert.equal(out[3], 30);
+  // R 通道
+  assert.equal(out[4], 255);
+  assert.equal(out[5], 5);
+});
+
+test('parseYoloxPostOutput extracts Hand(3), maps Left/Right IoU, mirrors coords, and filters tiny/low-score boxes', () => {
+  // 每行 7 项：[batchno, classid, score, x1, y1, x2, y2]
+  const raw = new Float32Array([
+    0, 0, 0.95, 10, 10, 200, 300, // Body(0) 忽略
+    0, 3, 0.72, 32, 64, 96, 128, // Hand(3) -> 归一化 [0.1,0.2,0.3,0.4]
+    0, 4, 0.68, 34, 66, 94, 126, // Left-Hand(4) 高 IoU -> handedness=0
+    0, 5, 0.52, 224, 96, 288, 160, // 高分 Right-Hand(5) 未被 Hand(3) 覆盖 -> 补充收入
+    0, 3, 0.12, 100, 100, 160, 160, // 低分过滤
+    0, 3, 0.88, 10, 10, 13, 13, // 超小噪点过滤
+  ]);
+
+  const unmirrored = parseYoloxPostOutput(raw, 320, 320, false, 0.24);
+  assert.equal(unmirrored.length, 2);
+  assert.equal(unmirrored[0].handedness, 0);
+  assert.ok(Math.abs(unmirrored[0].cx - 0.2) < 0.005);
+  assert.ok(Math.abs(unmirrored[0].cy - 0.3) < 0.005);
+  assert.equal(unmirrored[1].handedness, 1);
+  assert.ok(Math.abs(unmirrored[1].cx - 0.8) < 0.005);
+
+  const mirrored = parseYoloxPostOutput(raw, 320, 320, true, 0.24);
+  assert.equal(mirrored.length, 2);
+  assert.ok(Math.abs(mirrored[0].cx - 0.8) < 0.005, `Expected mirrored cx≈0.8, got ${mirrored[0].cx}`);
+  assert.ok(Math.abs(mirrored[1].cx - 0.2) < 0.005, `Expected mirrored cx≈0.2, got ${mirrored[1].cx}`);
+});
+
+test('nmsHandBoxes suppresses overlapping duplicates and keeps distinct hands', () => {
+  const boxes: OnnxHandBox[] = [
+    { cx: 0.3, cy: 0.5, x1: 0.2, y1: 0.4, x2: 0.4, y2: 0.6, score: 0.9, handedness: -1 },
+    { cx: 0.31, cy: 0.51, x1: 0.21, y1: 0.41, x2: 0.41, y2: 0.61, score: 0.6, handedness: 0 },
+    { cx: 0.7, cy: 0.5, x1: 0.6, y1: 0.4, x2: 0.8, y2: 0.6, score: 0.75, handedness: 1 },
+  ];
+  const kept = nmsHandBoxes(boxes, 0.45);
+  assert.equal(kept.length, 2);
+  assert.equal(kept[0].score, 0.9);
+  assert.equal(kept[1].score, 0.75);
+});
+
+test('public/models ships lightweight YOLOX-Nano ONNX model and Apache-2.0 LICENSE', () => {
+  const modelPath = new URL('../public/models/yolox_n_hand_320.onnx', import.meta.url);
+  const licPath = new URL('../public/models/LICENSE-APACHE-2.0.txt', import.meta.url);
+  assert.equal(fs.existsSync(modelPath), true);
+  assert.equal(fs.existsSync(licPath), true);
+  const sizeBytes = fs.statSync(modelPath).size;
+  assert.ok(sizeBytes > 1_000_000 && sizeBytes < 10_000_000, `Unexpected model size: ${sizeBytes}`);
+});
+
+test('computeHandLandmarkAnchor and computeOnnxBoxAnchor align to palm center', () => {
+  const lm = Array.from({ length: 21 }, () => ({ x: 0.5, y: 0.5 }));
+  lm[0] = { x: 0.4, y: 0.66 };
+  lm[5] = { x: 0.36, y: 0.54 };
+  lm[9] = { x: 0.4, y: 0.52 };
+  lm[10] = { x: 0.4, y: 0.46 };
+  lm[17] = { x: 0.44, y: 0.55 };
+  const handAnchor = computeHandLandmarkAnchor(lm);
+  assert.ok(handAnchor.y > 0.52 && handAnchor.y < 0.57, `Unexpected handAnchor.y=${handAnchor.y}`);
+
+  const boxAnchor = computeOnnxBoxAnchor({ cx: 0.4, cy: 0.52, y1: 0.4, y2: 0.66 });
+  assert.ok(Math.abs(boxAnchor.x - handAnchor.x) < 0.01);
+  assert.ok(Math.abs(boxAnchor.y - handAnchor.y) < 0.025, `Expected boxAnchor (${boxAnchor.y}) near handAnchor (${handAnchor.y})`);
+});
+
+test('applyLowSpeedDeadzone suppresses tiny jitter at low speed and passes fast swings untouched', () => {
+  const prev = { x: 0.5, y: 0.5 };
+  // 低速微颤（d = 0.005 < deadzone 0.0085）：抑制 > 85%
+  const micro = applyLowSpeedDeadzone(prev, { x: 0.503, y: 0.504 }, 0.15);
+  assert.ok(Math.hypot(micro.x - prev.x, micro.y - prev.y) < 0.0008);
+
+  // 高速大幅位移（speedNorm >= 0.75）：100% 零延迟直通
+  const fastTarget = { x: 0.503, y: 0.504 };
+  const fastOut = applyLowSpeedDeadzone(prev, fastTarget, 1.2);
+  assert.deepEqual(fastOut, fastTarget);
+
+  // 过渡带连续单调（不跳变）
+  const midLow = applyLowSpeedDeadzone(prev, { x: 0.512, y: 0.5 }, 0.1);
+  const midHigh = applyLowSpeedDeadzone(prev, { x: 0.522, y: 0.5 }, 0.1);
+  assert.ok(midLow.x > prev.x && midHigh.x > midLow.x && midHigh.x <= 0.522);
+});
+
+test('tuned OneEuroFilter2D holds steady against low-speed jitter while tracking fast swings', () => {
+  const f = new OneEuroFilter2D(0.55, 0.14, 0.95, 1.45, 1.2);
+  let maxDevY = 0;
+  for (let i = 0; i < 30; i++) {
+    const jy = i % 2 === 0 ? 0.01 : -0.01;
+    const out = f.filter({ x: 0.5, y: 0.5 + jy }, i * 33);
+    if (i >= 10) maxDevY = Math.max(maxDevY, Math.abs(out.y - 0.5));
+  }
+  assert.ok(maxDevY < 0.005, `Expected low-speed Y deviation < 0.005, got ${maxDevY}`);
+
+  let last = { x: 0.5, y: 0.5 };
+  for (let i = 30; i < 36; i++) {
+    last = f.filter({ x: 0.5, y: 0.2 }, i * 33);
+  }
+  assert.ok(last.y < 0.26, `Expected fast vertical follow < 0.26, got ${last.y}`);
 });

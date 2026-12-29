@@ -92,7 +92,83 @@ export function pointDist(a: Point2D, b: Point2D): number {
 }
 
 /**
- * 几何拒识门控：剔除背景/衣服褶皱/脸部反光产生的过小或过大伪手掌。
+ * 统一 MediaPipe 21 点手掌中心锚点（以 middleMcp 9 为视觉核心对齐掌心与指根）：
+ * 相比旧版掌根四点上移，与 ONNX 边界框视觉中心天然贴近，大幅降低跨源切换阶跃。
+ */
+export function computeHandLandmarkAnchor(landmarks: Point2D[]): Point2D {
+  const weights: Array<[number, number]> = [
+    [9, 0.35],
+    [5, 0.2],
+    [17, 0.2],
+    [0, 0.15],
+    [10, 0.1],
+  ];
+  let wSum = 0;
+  let sx = 0;
+  let sy = 0;
+  for (let i = 0; i < weights.length; i++) {
+    const [idx, w] = weights[i];
+    const pt = landmarks[idx];
+    if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
+    wSum += w;
+    sx += pt.x * w;
+    sy += pt.y * w;
+  }
+  if (wSum <= 0) {
+    const w0 = landmarks[0] ?? { x: 0.5, y: 0.5 };
+    return { x: w0.x, y: w0.y };
+  }
+  return { x: sx / wSum, y: sy / wSum };
+}
+
+/**
+ * 将含指尖的 ONNX 手框中心轻微下移向掌心（+6% 框高），与 MediaPipe / Pose 手掌中心对齐。
+ */
+export function computeOnnxBoxAnchor(box: {
+  cx: number;
+  cy: number;
+  y1: number;
+  y2: number;
+}): Point2D {
+  const boxH = Math.max(0, box.y2 - box.y1);
+  return {
+    x: box.cx,
+    y: box.cy + boxH * 0.06,
+  };
+}
+
+/**
+ * 低速平滑迟滞死区（专治低速/静止时 6/7 像素级微颤与抽动）：
+ * - 中高速挥舞（speedNorm >= 0.75）100% 零延迟直通
+ * - 低速区间对死区内微颤仅跟随 8%，过渡带采用三次 smoothstep 连续放大，零台阶感
+ */
+export function applyLowSpeedDeadzone(
+  prev: Point2D,
+  next: Point2D,
+  speedNorm: number,
+  deadzoneRadius = 0.0085,
+  softBand = 0.018,
+): Point2D {
+  if (!Number.isFinite(prev.x) || !Number.isFinite(prev.y)) return next;
+  if (!Number.isFinite(next.x) || !Number.isFinite(next.y)) return prev;
+  if (speedNorm >= 0.75) return next;
+  const d = pointDist(prev, next);
+  if (d >= deadzoneRadius + softBand) return next;
+  let gain = 0.08;
+  if (d > deadzoneRadius && softBand > 0) {
+    const t = (d - deadzoneRadius) / softBand;
+    const smooth = t * t * (3 - 2 * t);
+    gain = 0.08 + 0.92 * smooth;
+  }
+  return {
+    x: prev.x + (next.x - prev.x) * gain,
+    y: prev.y + (next.y - prev.y) * gain,
+  };
+}
+
+/**
+ * 几何拒识门控（全向手版）：支持手心、手背、手侧边/刀手与半握拳，
+ * 仅剔除过小噪点、过大伪影或完全退化的 1D 直线伪影。
  */
 export function isValidHandGeometry(landmarks: Point2D[]): boolean {
   if (landmarks.length < 18) return false;
@@ -103,18 +179,270 @@ export function isValidHandGeometry(landmarks: Point2D[]): boolean {
 
   // 手腕到中指掌指关节的掌长
   const palmLen = pointDist(wrist, middleMcp);
-  if (palmLen < 0.022 || palmLen > 0.36) return false;
+  if (palmLen < 0.02 || palmLen > 0.42) return false;
+
+  // 计算整体包围盒跨度，识别极小噪点与 1D 退化伪影
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < landmarks.length; i++) {
+    const pt = landmarks[i];
+    if (pt.x < minX) minX = pt.x;
+    if (pt.x > maxX) maxX = pt.x;
+    if (pt.y < minY) minY = pt.y;
+    if (pt.y > maxY) maxY = pt.y;
+  }
+  const bboxW = maxX - minX;
+  const bboxH = maxY - minY;
+  const maxSpan = Math.max(bboxW, bboxH);
+  const minSpan = Math.min(bboxW, bboxH);
+  if (maxSpan < 0.032 || maxSpan > 0.56 || minSpan < 0.008) return false;
 
   // 掌宽（食指根到小指根）与掌长比例合理性校验
   const palmWidth = pointDist(indexMcp, pinkyMcp);
-  if (palmWidth < 0.014 || palmWidth > 0.34) return false;
-
   const ratio = palmWidth / Math.max(0.001, palmLen);
-  if (ratio < 0.22 || ratio > 2.3) return false;
+  if (palmWidth > 0.36 || ratio > 2.4) return false;
+
+  // 侧手 / 刀手 / 竖掌投影坍缩场景：校验指端/指节延伸度，有真实指节则放行！
+  if (palmWidth < 0.014 || ratio < 0.22) {
+    const fingerIndices = [6, 8, 10, 12, 14, 16, 18, 20];
+    let maxFingerDist = 0;
+    for (let i = 0; i < fingerIndices.length; i++) {
+      const idx = fingerIndices[i];
+      if (idx < landmarks.length) {
+        const d = pointDist(wrist, landmarks[idx]);
+        if (d > maxFingerDist) maxFingerDist = d;
+      }
+    }
+    if (maxFingerDist < palmLen * 1.08) return false;
+  }
 
   // 放宽边缘容忍：手甩到画面外半只（-0.14..1.14）仍视为有效手，交由渲染层边缘吸附保持 6/7 跟随
   if (wrist.x < -0.14 || wrist.x > 1.14 || wrist.y < -0.14 || wrist.y > 1.14) return false;
   return true;
+}
+
+export interface PosePalmResult {
+  palm: Point2D;
+  angle: number;
+}
+
+/**
+ * 利用 PoseLandmarker 的腕点 (15/16) 与手掌辅助点 (17/18 小指、19/20 食指、21/22 拇指)
+ * 估算全向手掌中心与自然倾角（正手、手背、侧边、重度运动模糊皆可用）。
+ */
+export function computePosePalmAnchor(
+  wrist: Point2D,
+  pinky: Point2D | undefined,
+  index: Point2D | undefined,
+  thumb: Point2D | undefined,
+  elbow: Point2D | undefined,
+  shoulderWidth: number,
+): PosePalmResult {
+  let palm: Point2D;
+  if (pinky || index || thumb) {
+    let wSum = 0.3;
+    let sx = wrist.x * 0.3;
+    let sy = wrist.y * 0.3;
+    if (index) {
+      wSum += 0.3;
+      sx += index.x * 0.3;
+      sy += index.y * 0.3;
+    }
+    if (pinky) {
+      wSum += 0.25;
+      sx += pinky.x * 0.25;
+      sy += pinky.y * 0.25;
+    }
+    if (thumb) {
+      wSum += 0.15;
+      sx += thumb.x * 0.15;
+      sy += thumb.y * 0.15;
+    }
+    palm = { x: sx / wSum, y: sy / wSum };
+  } else if (elbow) {
+    const dx = wrist.x - elbow.x;
+    const dy = wrist.y - elbow.y;
+    const len = Math.hypot(dx, dy);
+    const ext = Math.max(0.026, shoulderWidth * 0.15);
+    if (len > 0.001) {
+      palm = {
+        x: wrist.x + (dx / len) * ext,
+        y: wrist.y + (dy / len) * ext,
+      };
+    } else {
+      palm = { x: wrist.x, y: wrist.y - ext };
+    }
+  } else {
+    palm = { x: wrist.x, y: wrist.y - Math.max(0.025, shoulderWidth * 0.14) };
+  }
+
+  let dx = 0;
+  let dy = -1;
+  if (index && pinky) {
+    dx = (index.x + pinky.x) * 0.5 - wrist.x;
+    dy = (index.y + pinky.y) * 0.5 - wrist.y;
+  } else if (index) {
+    dx = index.x - wrist.x;
+    dy = index.y - wrist.y;
+  } else if (pinky) {
+    dx = pinky.x - wrist.x;
+    dy = pinky.y - wrist.y;
+  } else if (elbow) {
+    dx = wrist.x - elbow.x;
+    dy = wrist.y - elbow.y;
+  }
+  const angle = Math.max(-0.85, Math.min(0.85, (Math.atan2(dy, dx) + Math.PI / 2) * 0.78));
+  return { palm, angle };
+}
+
+/**
+ * 轻量 2D 各向异性恒速卡尔曼滤波器（零数组分配，专治暗光模糊与高速往复拐点）：
+ * - X 轴过程噪声低，抑住横向抖动
+ * - Y 轴过程噪声高，67 上下高速挥舞换向极速跟上
+ */
+export class HandKalman2D {
+  private initDone = false;
+  private x = 0.5;
+  private vx = 0;
+  private y = 0.5;
+  private vy = 0;
+
+  // X 轴 2x2 协方差矩阵 (p00, p01, p11，对称)
+  private px00 = 0.02;
+  private px01 = 0;
+  private px11 = 1.0;
+
+  // Y 轴 2x2 协方差矩阵
+  private py00 = 0.02;
+  private py01 = 0;
+  private py11 = 1.0;
+
+  private readonly qX: number;
+  private readonly qY: number;
+  private readonly rX: number;
+  private readonly rY: number;
+
+  constructor(
+    processNoiseX = 1.8,
+    processNoiseY = 8.5,
+    baseMeasNoiseX = 0.0012,
+    baseMeasNoiseY = 0.0009,
+  ) {
+    this.qX = processNoiseX;
+    this.qY = processNoiseY;
+    this.rX = baseMeasNoiseX;
+    this.rY = baseMeasNoiseY;
+  }
+
+  isInitialized(): boolean {
+    return this.initDone;
+  }
+
+  reset(x: number, y: number, vx = 0, vy = 0): void {
+    this.x = Number.isFinite(x) ? x : 0.5;
+    this.y = Number.isFinite(y) ? y : 0.5;
+    this.vx = Number.isFinite(vx) ? Math.max(-4.8, Math.min(4.8, vx)) : 0;
+    this.vy = Number.isFinite(vy) ? Math.max(-8.0, Math.min(8.0, vy)) : 0;
+    this.px00 = 0.015;
+    this.px01 = 0;
+    this.px11 = 0.8;
+    this.py00 = 0.015;
+    this.py01 = 0;
+    this.py11 = 0.8;
+    this.initDone = true;
+  }
+
+  predict(
+    dtSec: number,
+    verticalPriority = true,
+  ): { x: number; y: number; vx: number; vy: number } {
+    if (!this.initDone) {
+      return { x: this.x, y: this.y, vx: 0, vy: 0 };
+    }
+    const dt = Math.max(0.004, Math.min(0.16, Number.isFinite(dtSec) ? dtSec : 0.033));
+    const dt2 = dt * dt;
+    const dt3 = dt2 * dt;
+    const dt4 = dt3 * dt;
+
+    // 轻量速度阻尼，避免丢失观测时无限飘出屏幕
+    const dampX = Math.exp(-(verticalPriority ? 7.5 : 3.0) * dt);
+    const dampY = Math.exp(-3.2 * dt);
+    this.x += this.vx * dt * (verticalPriority ? 0.65 : 1.0);
+    this.y += this.vy * dt;
+    this.vx = Math.max(-4.8, Math.min(4.8, this.vx * dampX));
+    this.vy = Math.max(-8.0, Math.min(8.0, this.vy * dampY));
+
+    // P = F * P * F^T + Q (白噪声加速度模型)
+    const nx00 = this.px00 + 2 * dt * this.px01 + dt2 * this.px11 + 0.25 * dt4 * this.qX;
+    const nx01 = this.px01 + dt * this.px11 + 0.5 * dt3 * this.qX;
+    const nx11 = this.px11 + dt2 * this.qX;
+    this.px00 = nx00;
+    this.px01 = nx01;
+    this.px11 = nx11;
+
+    const ny00 = this.py00 + 2 * dt * this.py01 + dt2 * this.py11 + 0.25 * dt4 * this.qY;
+    const ny01 = this.py01 + dt * this.py11 + 0.5 * dt3 * this.qY;
+    const ny11 = this.py11 + dt2 * this.qY;
+    this.py00 = ny00;
+    this.py01 = ny01;
+    this.py11 = ny11;
+
+    return { x: this.x, y: this.y, vx: this.vx, vy: this.vy };
+  }
+
+  update(
+    measX: number,
+    measY: number,
+    measNoiseScale = 1.0,
+  ): { x: number; y: number; vx: number; vy: number } {
+    if (!Number.isFinite(measX) || !Number.isFinite(measY)) {
+      return { x: this.x, y: this.y, vx: this.vx, vy: this.vy };
+    }
+    if (!this.initDone) {
+      this.reset(measX, measY, 0, 0);
+      return { x: this.x, y: this.y, vx: 0, vy: 0 };
+    }
+
+    const scale = Math.max(0.25, Number.isFinite(measNoiseScale) ? measNoiseScale : 1.0);
+    const rx = this.rX * scale;
+    const ry = this.rY * scale;
+
+    // X 轴标量卡尔曼更新
+    const sx = this.px00 + rx;
+    const kx0 = this.px00 / sx;
+    const kx1 = this.px01 / sx;
+    const innovX = measX - this.x;
+    this.x += kx0 * innovX;
+    this.vx = Math.max(-4.8, Math.min(4.8, this.vx + kx1 * innovX));
+    const oldPx00 = this.px00;
+    const oldPx01 = this.px01;
+    this.px00 = Math.max(1e-6, (1 - kx0) * oldPx00);
+    this.px01 = (1 - kx0) * oldPx01;
+    this.px11 = Math.max(1e-5, this.px11 - kx1 * oldPx01);
+
+    // Y 轴标量卡尔曼更新（带拐点新息自适应：大幅反向甩手时瞬间抬升速度协方差，消除反转滞后）
+    const innovY = measY - this.y;
+    const absInnovY = Math.abs(innovY);
+    if (absInnovY > 0.045) {
+      const boost = Math.min(8.0, (absInnovY - 0.045) / 0.03 + 1.0);
+      this.py00 += 0.002 * boost;
+      this.py11 += 1.2 * boost;
+    }
+    const sy = this.py00 + ry;
+    const ky0 = this.py00 / sy;
+    const ky1 = this.py01 / sy;
+    this.y += ky0 * innovY;
+    this.vy = Math.max(-8.0, Math.min(8.0, this.vy + ky1 * innovY));
+    const oldPy00 = this.py00;
+    const oldPy01 = this.py01;
+    this.py00 = Math.max(1e-6, (1 - ky0) * oldPy00);
+    this.py01 = (1 - ky0) * oldPy01;
+    this.py11 = Math.max(1e-5, this.py11 - ky1 * oldPy01);
+
+    return { x: this.x, y: this.y, vx: this.vx, vy: this.vy };
+  }
 }
 
 /**
