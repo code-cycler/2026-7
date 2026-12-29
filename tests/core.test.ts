@@ -370,4 +370,13 @@ test('isOutlierJump and predictPointWithDamping prevent flying 6/7 artifacts', (
   // 撞边保护 + 最大单步限幅
   const clamped = predictPointWithDamping({ x: 0.3, y: 0.08 }, 0, -10.0, 0.1, 0);
   assert.ok(clamped.y >= 0.05);
+  // NaN 免疫校验
+  const safe = predictPointWithDamping({ x: Number.NaN, y: 0.5 }, Number.NaN, Number.NaN, Number.NaN, 10);
+  assert.ok(Number.isFinite(safe.x) && Number.isFinite(safe.y));
+});
+
+test('WaveDetector stays immune to NaN hand velocity', () => {
+  const wd = new WaveDetector();
+  const res = wd.update([makeHand('L', 'Left', '6', 0.4, Number.NaN, 100)], 100, true);
+  assert.ok(Number.isFinite(res.smoothedHz) && Number.isFinite(res.intensity));
 });

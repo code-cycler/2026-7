@@ -123,80 +123,81 @@ export class SceneRenderer {
     this.yearFlipProgress += (targetFlip - this.yearFlipProgress) * Math.min(1, dt * 4.5);
 
     ctx.save();
+    try {
+      // 轻微震屏（仅爆发瞬间）
+      if (shakeAmount > 0.01) {
+        const sx = (Math.random() - 0.5) * shakeAmount * 20;
+        const sy = (Math.random() - 0.5) * shakeAmount * 16;
+        ctx.translate(sx, sy);
+      }
 
-    // 轻微震屏（仅爆发瞬间）
-    if (shakeAmount > 0.01) {
-      const sx = (Math.random() - 0.5) * shakeAmount * 20;
-      const sy = (Math.random() - 0.5) * shakeAmount * 16;
-      ctx.translate(sx, sy);
-    }
+      // 1. 视频底图 / 演示氛围背景 + 暗场滤镜
+      this.drawBackdrop(ctx, width, height, video, frame.source === 'demo', settings, palette, timeSec, wave.intensity, lowFx);
 
-    // 1. 视频底图 / 演示氛围背景 + 暗场滤镜
-    this.drawBackdrop(ctx, width, height, video, frame.source === 'demo', settings, palette, timeSec, wave.intensity, lowFx);
+      // 2. 暗角与狂欢霓虹光边
+      this.drawVignetteAndEdges(ctx, width, height, palette, wave.intensity, isCelebration, beatPulse, lowFx);
 
-    // 2. 暗角与狂欢霓虹光边
-    this.drawVignetteAndEdges(ctx, width, height, palette, wave.intensity, isCelebration, beatPulse, lowFx);
+      // 3. 荧光骨架与手掌连线（批量绘制，零 shadowBlur）
+      if (settings.showSkeleton) {
+        this.drawSkeletons(ctx, width, height, frame.persons, frame.hands, palette, wave.intensity);
+      }
 
-    // 3. 荧光骨架与手掌连线（批量绘制，零 shadowBlur）
-    if (settings.showSkeleton) {
-      this.drawSkeletons(ctx, width, height, frame.persons, frame.hands, palette, wave.intensity);
-    }
+      // 4. 手部霓虹拖尾
+      particles.renderTrails(ctx, palette, nowMs);
 
-    // 4. 手部霓虹拖尾
-    particles.renderTrails(ctx, palette, nowMs);
+      // 5. 震波光环、烟花火花与 67 雪花粒子（置于贴纸后方，保证 202 与双手 6/7 始终清晰突出）
+      particles.renderShockwaves(ctx);
+      particles.renderSparks(ctx);
+      particles.renderSnow(ctx, font, !lowFx);
 
-    // 5. 震波光环、烟花火花与 67 雪花粒子（置于贴纸后方，保证 202 与双手 6/7 始终清晰突出）
-    particles.renderShockwaves(ctx);
-    particles.renderSparks(ctx);
-    particles.renderSnow(ctx, font, !lowFx);
+      // 6. 艺术字「202」（2026→2027 横幅已上移至顶部时间与 202 之间，互不遮挡）
+      this.drawYearAnchor(
+        ctx,
+        width,
+        height,
+        settings,
+        palette,
+        font,
+        clock,
+        wave,
+        timeSec,
+        beatPulse,
+        t,
+        lowFx,
+      );
 
-    // 6. 艺术字「202」（2026→2027 横幅已上移至顶部时间与 202 之间，互不遮挡）
-    this.drawYearAnchor(
-      ctx,
-      width,
-      height,
-      settings,
-      palette,
-      font,
-      clock,
-      wave,
-      timeSec,
-      beatPulse,
-      t,
-      lowFx,
-    );
+      // 7. 手部超大号「6」/「7」弹性艺术字贴纸
+      this.drawHandStickers(ctx, width, height, frame, settings, palette, font, nowMs, dt, wave.intensity, lowFx);
 
-    // 7. 手部超大号「6」/「7」弹性艺术字贴纸
-    this.drawHandStickers(ctx, width, height, frame, settings, palette, font, nowMs, dt, wave.intensity, lowFx);
+      // 9. 顶部当前时间 + 距跨年倒数（纯净拍摄模式下依然保留用户需求的核心时间与 202）
+      this.drawTopClock(ctx, width, height, clock, palette, font, settings.hideUi, t, lowFx);
 
-    // 9. 顶部当前时间 + 距跨年倒数（纯净拍摄模式下依然保留用户需求的核心时间与 202）
-    this.drawTopClock(ctx, width, height, clock, palette, font, settings.hideUi, t, lowFx);
+      // 10. 倒计时巨字 10..1
+      if (isCountdown && clock.countdownSeconds > 0) {
+        this.drawCountdownOverlay(ctx, width, height, clock.countdownSeconds, palette, font, nowMs, lowFx);
+      }
 
-    // 10. 倒计时巨字 10..1
-    if (isCountdown && clock.countdownSeconds > 0) {
-      this.drawCountdownOverlay(ctx, width, height, clock.countdownSeconds, palette, font, nowMs, lowFx);
-    }
+      // 11. 跨年零点闪现「2026 → 2027」狂欢大字
+      if (bannerAlpha > 0.02) {
+        this.drawCelebrationBanner(ctx, width, height, palette, font, bannerAlpha, timeSec, t, lowFx);
+      }
 
-    // 11. 跨年零点闪现「2026 → 2027」狂欢大字
-    if (bannerAlpha > 0.02) {
-      this.drawCelebrationBanner(ctx, width, height, palette, font, bannerAlpha, timeSec, t, lowFx);
-    }
+      // 12. 可选：极客节奏挑战与挥舞能量槽 HUD（hideUi 开启时自动隐藏）
+      if (!settings.hideUi && settings.showRhythmHud) {
+        this.drawRhythmHud(ctx, width, height, wave, palette, font, isCelebration, t, lowFx);
+      }
 
-    // 12. 可选：极客节奏挑战与挥舞能量槽 HUD（hideUi 开启时自动隐藏）
-    if (!settings.hideUi && settings.showRhythmHud) {
-      this.drawRhythmHud(ctx, width, height, wave, palette, font, isCelebration, t, lowFx);
-    }
-
-    // 13. 能量满格 / 跨年零点闪白 & 色差边缘冲击
-    if (flashAlpha > 0.01) {
-      ctx.save();
-      ctx.globalAlpha = flashAlpha * 0.52;
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(-30, -30, width + 60, height + 60);
+      // 13. 能量满格 / 跨年零点闪白 & 色差边缘冲击
+      if (flashAlpha > 0.01) {
+        ctx.save();
+        ctx.globalAlpha = flashAlpha * 0.52;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(-30, -30, width + 60, height + 60);
+        ctx.restore();
+      }
+    } finally {
       ctx.restore();
     }
-
-    ctx.restore();
   }
 
   private drawBackdrop(
@@ -602,7 +603,7 @@ export class SceneRenderer {
       const targetAngle = h.angle + dynamicTilt;
 
       const existing = this.stickers.get(h.id);
-      if (existing) {
+      if (existing && Number.isFinite(tx) && Number.isFinite(ty)) {
         existing.x += (tx - existing.x) * posSmoothRate;
         existing.y += (ty - existing.y) * posSmoothRate;
         existing.angle += (targetAngle - existing.angle) * angleSmoothRate;
@@ -612,7 +613,7 @@ export class SceneRenderer {
         existing.label = h.label;
         existing.anatomicalSide = h.anatomicalSide;
         existing.personIndex = h.personIndex;
-      } else {
+      } else if (Number.isFinite(tx) && Number.isFinite(ty)) {
         this.stickers.set(h.id, {
           x: tx,
           y: ty,
@@ -636,6 +637,17 @@ export class SceneRenderer {
           this.stickers.delete(id);
           continue;
         }
+      }
+
+      if (
+        !Number.isFinite(st.x) ||
+        !Number.isFinite(st.y) ||
+        !Number.isFinite(st.angle) ||
+        !Number.isFinite(st.scale) ||
+        !Number.isFinite(st.alpha)
+      ) {
+        this.stickers.delete(id);
+        continue;
       }
 
       if (st.alpha <= 0.03 || st.scale <= 0.05) continue;
@@ -979,23 +991,24 @@ export class SceneRenderer {
   }
 
   private hexToRgba(hex: string, alpha: number): string {
-    const aKey = Math.round(alpha * 100);
+    const safeAlpha = Number.isFinite(alpha) ? Math.max(0, Math.min(1, alpha)) : 1;
+    const aKey = Math.round(safeAlpha * 100);
     const key = `${hex}|${aKey}`;
     const cached = this.rgbaCache.get(key);
     if (cached) return cached;
 
-    let result = `rgba(255, 255, 255, ${alpha})`;
+    let result = `rgba(255, 255, 255, ${safeAlpha})`;
     const clean = hex.replace('#', '');
     if (clean.length === 3) {
       const r = Number.parseInt(clean[0] + clean[0], 16);
       const g = Number.parseInt(clean[1] + clean[1], 16);
       const b = Number.parseInt(clean[2] + clean[2], 16);
-      result = `rgba(${r}, ${g}, ${b}, ${alpha})`;
+      result = `rgba(${r}, ${g}, ${b}, ${safeAlpha})`;
     } else if (clean.length === 6) {
       const r = Number.parseInt(clean.slice(0, 2), 16);
       const g = Number.parseInt(clean.slice(2, 4), 16);
       const b = Number.parseInt(clean.slice(4, 6), 16);
-      result = `rgba(${r}, ${g}, ${b}, ${alpha})`;
+      result = `rgba(${r}, ${g}, ${b}, ${safeAlpha})`;
     }
     if (this.rgbaCache.size > 128) this.rgbaCache.clear();
     this.rgbaCache.set(key, result);

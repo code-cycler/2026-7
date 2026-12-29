@@ -155,6 +155,10 @@ export function dedupeHandsSpatial(
   return kept;
 }
 
+function finiteOr(v: number, fallback = 0): number {
+  return Number.isFinite(v) ? v : fallback;
+}
+
 /**
  * 带阻尼的恒速前向预测：
  * - 用于 30 FPS 视觉推理之间的 60 FPS 渲染补帧，让 6/7 提前咬住手部运动，极度跟手
@@ -167,14 +171,18 @@ export function predictPointWithDamping(
   dtSec: number,
   damping = 10,
 ): Point2D {
-  const safeDt = Math.max(0, Math.min(0.16, dtSec));
+  const sx = finiteOr(pt.x, 0.5);
+  const sy = finiteOr(pt.y, 0.5);
+  const svx = finiteOr(vx, 0);
+  const svy = finiteOr(vy, 0);
+  const safeDt = Math.max(0, Math.min(0.16, finiteOr(dtSec, 0)));
   const effectiveDt = damping > 0 ? (1 - Math.exp(-damping * safeDt)) / damping : safeDt;
   // 单步预测最大位移限制在 0.09 以内，杜绝过冲飞走
-  const dx = Math.max(-0.09, Math.min(0.09, vx * effectiveDt));
-  const dy = Math.max(-0.09, Math.min(0.09, vy * effectiveDt));
+  const dx = Math.max(-0.09, Math.min(0.09, svx * effectiveDt));
+  const dy = Math.max(-0.09, Math.min(0.09, svy * effectiveDt));
   return {
-    x: Math.max(0.03, Math.min(0.97, pt.x + dx)),
-    y: Math.max(0.05, Math.min(0.95, pt.y + dy)),
+    x: Math.max(0.03, Math.min(0.97, sx + dx)),
+    y: Math.max(0.05, Math.min(0.95, sy + dy)),
   };
 }
 

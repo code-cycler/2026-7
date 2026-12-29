@@ -566,10 +566,14 @@ export class VisionTracker {
 
       const rawVx = (wrist.x - prev.wrist.x) / dtSec;
       const rawVy = (wrist.y - prev.wrist.y) / dtSec;
-      const clampedVx = Math.max(-4.5, Math.min(4.5, rawVx));
-      const clampedVy = Math.max(-5.5, Math.min(5.5, rawVy));
-      const vx = prev.lastSeenMs === nowMs ? clampedVx : prev.vx * 0.35 + clampedVx * 0.65;
-      const vy = prev.lastSeenMs === nowMs ? clampedVy : prev.vy * 0.35 + clampedVy * 0.65;
+      const safeRawVx = Number.isFinite(rawVx) ? rawVx : 0;
+      const safeRawVy = Number.isFinite(rawVy) ? rawVy : 0;
+      const clampedVx = Math.max(-4.5, Math.min(4.5, safeRawVx));
+      const clampedVy = Math.max(-5.5, Math.min(5.5, safeRawVy));
+      const prevVx = Number.isFinite(prev.vx) ? prev.vx : 0;
+      const prevVy = Number.isFinite(prev.vy) ? prev.vy : 0;
+      const vx = prev.lastSeenMs === nowMs ? clampedVx : prevVx * 0.35 + clampedVx * 0.65;
+      const vy = prev.lastSeenMs === nowMs ? clampedVy : prevVy * 0.35 + clampedVy * 0.65;
 
       // 出生确认防抖（拒识单帧幽灵杂点）：新出现的低置信度候选手至少连续 2 帧才弹出贴纸
       const confirmed = prev.seenStreak >= 2 || cand.hintScore >= 0.7;
@@ -686,8 +690,12 @@ export class VisionTracker {
 
         const rawVx = (w.x - prev.wrist.x) / dtSec;
         const rawVy = (w.y - prev.wrist.y) / dtSec;
-        const vx = prev.vx * 0.35 + Math.max(-4.5, Math.min(4.5, rawVx)) * 0.65;
-        const vy = prev.vy * 0.35 + Math.max(-5.5, Math.min(5.5, rawVy)) * 0.65;
+        const safeRawVx = Number.isFinite(rawVx) ? rawVx : 0;
+        const safeRawVy = Number.isFinite(rawVy) ? rawVy : 0;
+        const prevVx = Number.isFinite(prev.vx) ? prev.vx : 0;
+        const prevVy = Number.isFinite(prev.vy) ? prev.vy : 0;
+        const vx = prevVx * 0.35 + Math.max(-4.5, Math.min(4.5, safeRawVx)) * 0.65;
+        const vy = prevVy * 0.35 + Math.max(-5.5, Math.min(5.5, safeRawVy)) * 0.65;
 
         const raised = isWristRaisedNormalized(
           pair.shoulder,
@@ -757,12 +765,15 @@ export class VisionTracker {
         const minX = enforceSinglePair ? (isLeftSlot ? 0 : centerX - 0.03) : Math.max(0, rec.anchor.x - 0.22);
         const maxX = enforceSinglePair ? (isLeftSlot ? centerX + 0.03 : 1) : Math.min(1, rec.anchor.x + 0.22);
         const mc = this.motion.findMotionCentroid(predAnchor, 0.24, 0.34, minX, maxX);
-        if (mc && mc.energy > 0.14) {
+        if (mc && mc.energy > 0.14 && Number.isFinite(mc.point.x) && Number.isFinite(mc.point.y)) {
           const pull = Math.min(0.88, 0.48 + mc.energy * 0.42);
           const nextX = predAnchor.x + (mc.point.x - predAnchor.x) * pull;
           const nextY = predAnchor.y + (mc.point.y - predAnchor.y) * pull;
-          predVx = Math.max(-4.5, Math.min(4.5, (nextX - rec.anchor.x) / Math.max(0.016, dtCoast)));
-          predVy = Math.max(-5.5, Math.min(5.5, (nextY - rec.anchor.y) / Math.max(0.016, dtCoast)));
+          const denom = Math.max(0.016, Number.isFinite(dtCoast) ? dtCoast : 0.033);
+          predVx = Math.max(-4.5, Math.min(4.5, (nextX - rec.anchor.x) / denom));
+          predVy = Math.max(-5.5, Math.min(5.5, (nextY - rec.anchor.y) / denom));
+          if (!Number.isFinite(predVx)) predVx = 0;
+          if (!Number.isFinite(predVy)) predVy = 0;
           predAnchor = { x: nextX, y: nextY };
           predWrist = { x: nextX, y: nextY };
           rec.anchor = predAnchor;

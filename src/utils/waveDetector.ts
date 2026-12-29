@@ -89,15 +89,15 @@ export class WaveDetector {
     const y7 = hand7 ? hand7.wrist.y : null;
 
     const vy6 =
-      hand6 && Math.abs(hand6.vy) > 0.001
+      hand6 && Number.isFinite(hand6.vy) && Math.abs(hand6.vy) > 0.001
         ? hand6.vy
-        : y6 !== null && this.prevY6 !== null
+        : y6 !== null && this.prevY6 !== null && Number.isFinite(y6)
           ? (y6 - this.prevY6) / dtSec
           : 0;
     const vy7 =
-      hand7 && Math.abs(hand7.vy) > 0.001
+      hand7 && Number.isFinite(hand7.vy) && Math.abs(hand7.vy) > 0.001
         ? hand7.vy
-        : y7 !== null && this.prevY7 !== null
+        : y7 !== null && this.prevY7 !== null && Number.isFinite(y7)
           ? (y7 - this.prevY7) / dtSec
           : 0;
 
@@ -172,13 +172,15 @@ export class WaveDetector {
       }
     }
     // 加上即时速度兜底，让刚开始挥第一下就能看到雪花冒出
-    const instantFallbackHz = Math.min(4.5, Math.abs(driverSignal) / 1.4);
-    const targetHz = Math.min(6.0, Math.max(frequencyHz, instantFallbackHz * 0.72));
+    const safeDriver = Number.isFinite(driverSignal) ? driverSignal : 0;
+    const instantFallbackHz = Math.min(4.5, Math.abs(safeDriver) / 1.4);
+    const targetHz = Math.min(6.0, Math.max(Number.isFinite(frequencyHz) ? frequencyHz : 0, instantFallbackHz * 0.72));
 
-    // 平滑滤波：加速响应快，停止时丝滑衰减
+    // 平滑滤波：加速响应快，停止时丝滑衰减，并兜底防御 NaN 污染
+    if (!Number.isFinite(this.smoothedHz)) this.smoothedHz = 0;
     const alpha = targetHz > this.smoothedHz ? 0.28 : 0.08;
     this.smoothedHz = this.smoothedHz + (targetHz - this.smoothedHz) * alpha;
-    if (this.smoothedHz < 0.03) this.smoothedHz = 0;
+    if (!Number.isFinite(this.smoothedHz) || this.smoothedHz < 0.03) this.smoothedHz = 0;
 
     // 3) 窗口内判断双手是否处于交替挥舞状态（反相相关）
     const isAlternating = this.computeIsAlternating(isAntiPhaseInstant);
