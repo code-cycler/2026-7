@@ -346,12 +346,12 @@ export class VisionTracker {
         y: (rawWrist.y + indexMcp.y + middleMcp.y + pinkyMcp.y) / 4,
       };
       const rawAngle = Math.max(
-        -0.65,
-        Math.min(0.65, (Math.atan2(middleMcp.y - rawWrist.y, middleMcp.x - rawWrist.x) + Math.PI / 2) * 0.55),
+        -0.85,
+        Math.min(0.85, (Math.atan2(middleMcp.y - rawWrist.y, middleMcp.x - rawWrist.x) + Math.PI / 2) * 0.82),
       );
       const rawAnchor: Point2D = {
         x: palmCenter.x,
-        y: Math.max(0.08, palmCenter.y - 0.055),
+        y: Math.max(0.06, palmCenter.y - 0.012),
       };
 
       const match = matchByHandIdx.get(cand.index);
@@ -464,13 +464,13 @@ export class VisionTracker {
 
         const rawAnchor: Point2D = {
           x: rawW.x,
-          y: Math.max(0.08, rawW.y - Math.max(0.06, p.shoulderWidth * 0.34)),
+          y: Math.max(0.06, rawW.y - Math.max(0.025, p.shoulderWidth * 0.14)),
         };
         let rawAngle = 0;
         if (pair.elbow) {
           const dx = rawW.x - pair.elbow.x;
           const dy = rawW.y - pair.elbow.y;
-          rawAngle = Math.max(-0.55, Math.min(0.55, (Math.atan2(dy, dx) + Math.PI / 2) * 0.45));
+          rawAngle = Math.max(-0.75, Math.min(0.75, (Math.atan2(dy, dx) + Math.PI / 2) * 0.72));
         }
 
         const prev = this.getOrCreateRecord(
@@ -589,9 +589,9 @@ export class VisionTracker {
         label: sideToLabel(side, mappingMode),
         anatomicalSide: side,
         personIndex,
-        wristFilter: new OneEuroFilter2D(1.8, 0.28, 1.2),
-        anchorFilter: new OneEuroFilter2D(1.5, 0.24, 1.1),
-        angleFilter: new OneEuroFilter1D(1.6, 0.08, 1.0),
+        wristFilter: new OneEuroFilter2D(2.4, 0.42, 1.4),
+        anchorFilter: new OneEuroFilter2D(2.2, 0.38, 1.3),
+        angleFilter: new OneEuroFilter1D(2.0, 0.18, 1.2),
         sideVoter: new SideVoter(5),
       };
       this.prevHands.set(id, rec);

@@ -150,10 +150,7 @@ export class SceneRenderer {
     particles.renderSparks(ctx);
     particles.renderSnow(ctx, font, !lowFx);
 
-    // 6. 艺术字「202」（在画面侧边；跨年横幅闪现时柔和淡出避免短暂重叠）
-    const yearAnchorAlpha = bannerAlpha > 0.05 ? Math.max(0.12, 1 - bannerAlpha * 0.92) : 1;
-    ctx.save();
-    ctx.globalAlpha = yearAnchorAlpha;
+    // 6. 艺术字「202」（2026→2027 横幅已上移至顶部时间与 202 之间，互不遮挡）
     this.drawYearAnchor(
       ctx,
       width,
@@ -168,7 +165,6 @@ export class SceneRenderer {
       t,
       lowFx,
     );
-    ctx.restore();
 
     // 7. 手部超大号「6」/「7」弹性艺术字贴纸
     this.drawHandStickers(ctx, width, height, frame, settings, palette, font, nowMs, dt, wave.intensity, lowFx);
@@ -584,7 +580,10 @@ export class SceneRenderer {
     lowFx: boolean,
   ): void {
     const activeIds = new Set<string>();
-    const smoothRate = 1 - Math.exp(-18 * dt);
+    // 高响应平滑系数：挥手时贴纸紧咬手掌心、大幅度减少滞后感
+    const posSmoothRate = 1 - Math.exp(-34 * dt);
+    const angleSmoothRate = 1 - Math.exp(-28 * dt);
+    const scaleSmoothRate = 1 - Math.exp(-24 * dt);
 
     for (const h of frame.hands) {
       activeIds.add(h.id);
@@ -592,15 +591,19 @@ export class SceneRenderer {
       const ty = h.anchor.y * height;
       const person = frame.persons.find((p) => p.personIndex === h.personIndex);
       const shoulderFactor = person ? Math.max(0.78, Math.min(1.45, person.shoulderWidth / 0.2)) : 1;
-      const targetScale = h.raised ? (1 + intensity * 0.16) * shoulderFactor : 0;
+      // 挥舞速度越快，贴纸带一点弹性拉伸缩放与速度微倾
+      const speedBoost = Math.min(0.18, Math.abs(h.vy) * 0.045);
+      const targetScale = h.raised ? (1 + intensity * 0.14 + speedBoost) * shoulderFactor : 0;
+      const dynamicTilt = Math.max(-0.26, Math.min(0.26, (h.anatomicalSide === 'Left' ? 1 : -1) * h.vy * 0.06));
+      const targetAngle = h.angle + dynamicTilt;
 
       const existing = this.stickers.get(h.id);
       if (existing) {
-        existing.x += (tx - existing.x) * smoothRate;
-        existing.y += (ty - existing.y) * smoothRate;
-        existing.angle += (h.angle - existing.angle) * smoothRate;
-        existing.scale += (targetScale - existing.scale) * (1 - Math.exp(-14 * dt));
-        existing.alpha += ((h.raised ? 1 : 0) - existing.alpha) * (1 - Math.exp(-12 * dt));
+        existing.x += (tx - existing.x) * posSmoothRate;
+        existing.y += (ty - existing.y) * posSmoothRate;
+        existing.angle += (targetAngle - existing.angle) * angleSmoothRate;
+        existing.scale += (targetScale - existing.scale) * scaleSmoothRate;
+        existing.alpha += ((h.raised ? 1 : 0) - existing.alpha) * (1 - Math.exp(-16 * dt));
         existing.lastSeenMs = nowMs;
         existing.label = h.label;
         existing.anatomicalSide = h.anatomicalSide;
@@ -609,9 +612,9 @@ export class SceneRenderer {
         this.stickers.set(h.id, {
           x: tx,
           y: ty,
-          angle: h.angle,
-          scale: h.raised ? 0.35 : 0,
-          alpha: h.raised ? 0.85 : 0,
+          angle: targetAngle,
+          scale: h.raised ? 0.52 : 0,
+          alpha: h.raised ? 0.9 : 0,
           lastSeenMs: nowMs,
           label: h.label,
           anatomicalSide: h.anatomicalSide,
@@ -817,44 +820,55 @@ export class SceneRenderer {
     t: Translations,
     lowFx: boolean,
   ): void {
-    ctx.save();
-    ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
-    ctx.translate(width / 2, height * 0.5);
-    const scale = 1 + (1 - alpha) * 0.14;
-    ctx.scale(scale, scale);
-
+    const isPortrait = height > width;
     const txt = '2026 → 2027';
     // 自适应测量文本宽度，避免「像素街机」等宽体艺术字溢出屏幕两侧
-    let fittedSize = Math.min(width * 0.13, height * 0.15, 118);
+    let fittedSize = Math.min(width * 0.095, height * 0.105, 92);
     ctx.font = `${font.weight} ${Math.round(fittedSize)}px ${font.family}`;
-    const maxAllowedW = width * 0.82;
+    const maxAllowedW = width * 0.78;
     const measuredW = ctx.measureText(txt).width;
     if (measuredW > maxAllowedW && measuredW > 0) {
       fittedSize = Math.max(22, fittedSize * (maxAllowedW / measuredW));
-      ctx.font = `${font.weight} ${Math.round(fittedSize)}px ${font.family}`;
     }
     const size = fittedSize;
+
+    // 定位在「顶部日期时间胶囊」与「左中 202」之间的黄金区域，互不遮挡
+    const topY = isPortrait ? Math.max(18, height * 0.026) : 18;
+    const timeSize = Math.max(22, Math.min(42, width * (isPortrait ? 0.064 : 0.03)));
+    const dateSize = Math.max(11, Math.round(timeSize * 0.34));
+    const clockBottomY = topY + dateSize + timeSize + 38;
+    const yearTopY = height * (isPortrait ? 0.46 : 0.5) - Math.min(width * 0.09, 90) * 0.6;
+    const idealMidY = (clockBottomY + yearTopY) * 0.5;
+    const bannerY = Math.max(clockBottomY + size * 0.68, Math.min(height * 0.31, idealMidY));
+
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+    ctx.translate(width / 2, bannerY);
+    const scale = 1 + (1 - alpha) * 0.1;
+    ctx.scale(scale, scale);
+
+    ctx.font = `${font.weight} ${Math.round(size)}px ${font.family}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     if (!lowFx) {
       ctx.shadowColor = palette.primary;
       ctx.shadowBlur = 24;
     }
-    ctx.lineWidth = 10;
+    ctx.lineWidth = Math.max(6, size * 0.1);
     ctx.strokeStyle = 'rgba(0,0,0,0.85)';
     ctx.strokeText(txt, 0, 0);
 
-    const g = ctx.createLinearGradient(-width * 0.3, 0, width * 0.3, 0);
+    const g = ctx.createLinearGradient(-width * 0.25, 0, width * 0.25, 0);
     g.addColorStop(0, palette.primary);
     g.addColorStop(0.5 + Math.sin(timeSec * 4) * 0.15, '#ffffff');
     g.addColorStop(1, palette.secondary);
     ctx.fillStyle = g;
     ctx.fillText(txt, 0, 0);
 
-    ctx.font = '800 18px "Orbitron", "PingFang SC", system-ui, sans-serif';
-    ctx.shadowBlur = 12;
+    ctx.font = '800 15px "Orbitron", "PingFang SC", system-ui, sans-serif';
+    ctx.shadowBlur = lowFx ? 0 : 10;
     ctx.fillStyle = palette.accent;
-    ctx.fillText(t.canvasBannerSubtitle, 0, size * 0.72);
+    ctx.fillText(t.canvasBannerSubtitle, 0, size * 0.74);
     ctx.restore();
   }
 
