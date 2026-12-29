@@ -6,6 +6,10 @@ export type TrackingSource = 'camera' | 'demo';
 
 export type PerfMode = 'auto' | 'high' | 'eco';
 
+export type FramingMode = 'auto' | 'seated' | 'standing' | 'hands-only';
+
+export type DetectedFraming = 'seated' | 'standing' | 'hands-only';
+
 export type NewYearPhase =
   | 'standby'      // 日常待机：显示 202，举手贴 6/7
   | 'countdown'    // 跨年倒数：10→1
@@ -67,6 +71,8 @@ export interface TrackingFrame {
   fps: number;
   /** 模型加载状态提示 */
   status: string;
+  /** 当前自动识别或指定的拍摄场景 */
+  framing?: DetectedFraming;
 }
 
 export interface WaveMetrics {
@@ -141,4 +147,5 @@ export interface AppSettings {
   simulateMode: 'auto' | 'countdown' | 'celebration';
   yearPlacement: 'left-mid' | 'left-bottom' | 'right-mid' | 'left' | 'right';
   perfMode: PerfMode;
+  framingMode: FramingMode;
 }

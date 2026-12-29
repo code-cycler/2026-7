@@ -7,3 +7,4 @@ dist/
 coverage/
 .vite/
 .tmp-cert/
+微信视频*.mp4

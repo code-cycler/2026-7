@@ -1,4 +1,4 @@
-import type { PersonPose, Point2D } from '../types.ts';
+import type { DetectedFraming, PersonPose, Point2D } from '../types.ts';
 
 /**
  * 速度自适应低通滤波器（One-Euro Filter）
@@ -81,8 +81,77 @@ export function pointDist(a: Point2D, b: Point2D): number {
 }
 
 /**
- * 基于肩宽归一化比例的「举手判定」（支持迟滞防闪烁）
- * 远近距离自适应：不管站 0.5 米还是 3 米，抬手触发高度手感一致。
+ * 自动判断当前拍摄构图模式：
+ * - 没看到清晰双肩，或肩宽占比极大且肘/髋出画 → 'hands-only'（仅双手/超近景）
+ * - 看到双肩但髋部不可见或肩线偏下 → 'seated'（坐姿/半身近景）
+ * - 看到双肩且躯干较完整（或髋部可见）→ 'standing'（站姿/中远景）
+ */
+export function detectFramingMode(
+  persons: PersonPose[],
+  hasVisibleHips: boolean,
+  hasVisibleElbows: boolean,
+): DetectedFraming {
+  if (persons.length === 0) return 'hands-only';
+  const p = persons[0];
+  const hasShoulders = Boolean(p.leftShoulder && p.rightShoulder);
+  if (!hasShoulders) return 'hands-only';
+
+  const shoulderY =
+    p.leftShoulder && p.rightShoulder ? (p.leftShoulder.y + p.rightShoulder.y) * 0.5 : 0.5;
+
+  // 超近景：双肩几乎占满画面宽度或肩部掉到屏幕很靠下，基本只看得到头与近景双手
+  if (p.shoulderWidth >= 0.72 && !hasVisibleHips && !hasVisibleElbows) {
+    return 'hands-only';
+  }
+  if (shoulderY >= 0.68 && !hasVisibleHips) {
+    return 'hands-only';
+  }
+  // 站姿：能看到髋部，或者肩宽中等偏小且肩线位于上半屏
+  if (hasVisibleHips || (p.shoulderWidth <= 0.54 && shoulderY <= 0.48)) {
+    return 'standing';
+  }
+  return 'seated';
+}
+
+/**
+ * 结合手部左右分类与空间中线（人体中线 / 屏幕中线）推断真实解剖左右手：
+ * - 镜像前置模式下，真实左手通常在画面左侧（x < centerX），右手在画面右侧（x >= centerX）
+ * - 运动模糊时 HandLandmarker 置信度下降，空间左右比单帧模糊手掌判断稳 10 倍！
+ */
+export function inferSideWithSpatialFallback(
+  wristX: number,
+  bodyCenterX: number,
+  mirror: boolean,
+  hintSide: 'Left' | 'Right',
+  hintScore: number,
+  framing: DetectedFraming,
+): 'Left' | 'Right' {
+  // 镜像画面下：画面左侧对应真实左手；非镜像画面下：画面左侧对应真实右手
+  const spatialSide: 'Left' | 'Right' = mirror
+    ? wristX < bodyCenterX
+      ? 'Left'
+      : 'Right'
+    : wristX < bodyCenterX
+      ? 'Right'
+      : 'Left';
+
+  // 远离中线且手部模型置信度不足时，优先采用空间左右
+  const distFromCenter = Math.abs(wristX - bodyCenterX);
+  const strongHintThresh = framing === 'hands-only' ? 0.86 : 0.78;
+  if (hintScore < strongHintThresh && distFromCenter > 0.05) {
+    return spatialSide;
+  }
+  // 即便置信度中等，如果手明显在画面极左或极右却被模型判成相反手（典型运动模糊翻掌），纠正为空间左右
+  if (distFromCenter > 0.16 && hintScore < 0.94 && hintSide !== spatialSide) {
+    return spatialSide;
+  }
+  return hintSide;
+}
+
+/**
+ * 基于肩宽归一化比例与拍摄模式的「举手判定」（支持迟滞防闪烁）
+ * - 兼容远景小肩宽（不误触垂手）
+ * - 兼容坐姿厚衣服胸前挥手（y = 0.50–0.92）与仅双手超近景
  */
 export function isWristRaisedNormalized(
   shoulder: Point2D | undefined,
@@ -90,10 +159,31 @@ export function isWristRaisedNormalized(
   wrist: Point2D,
   shoulderWidth: number,
   wasRaised: boolean,
+  framing: DetectedFraming = 'standing',
+  absVy = 0,
 ): boolean {
+  // 仅双手超近景：只要手掌清晰出现在画面内即贴 6/7
+  if (framing === 'hands-only') {
+    return wrist.y < (wasRaised ? 0.985 : 0.96);
+  }
+
+  // 快速挥舞时直接视为活跃举手（专治 67 胸前交替挥手不闪烁）
+  if (absVy > 0.36 && wrist.y < 0.94) return true;
+
   const sw = Math.max(0.08, shoulderWidth);
+
+  if (framing === 'seated') {
+    // 坐姿近景：肩部常在 y = 0.52–0.68，双手常在胸前/镜头下半部挥动
+    if (wasRaised) {
+      if (shoulder && wrist.y < shoulder.y + sw * 0.72) return true;
+      return wrist.y < 0.92;
+    }
+    if (shoulder && wrist.y < shoulder.y + sw * 0.52) return true;
+    return wrist.y < 0.86;
+  }
+
+  // 站姿（兼顾原有远景防误触逻辑）
   if (wasRaised) {
-    // 保持态适当放宽，防止手在肩肘临界线抖动闪烁
     if (shoulder && wrist.y < shoulder.y + sw * 0.62) return true;
     if (elbow && shoulder && wrist.y < elbow.y + sw * 0.12 && wrist.y < shoulder.y + sw * 0.9) {
       return true;
@@ -101,10 +191,8 @@ export function isWristRaisedNormalized(
     if (!shoulder && elbow && wrist.y < elbow.y + sw * 0.15) return true;
     return !shoulder && !elbow && wrist.y < 0.62;
   }
-  // 触发态：有肩膀时以肩宽归一化高度为准，避免远景垂手微弯肘误触发贴 6/7
   if (shoulder) {
     if (wrist.y < shoulder.y + sw * 0.36) return true;
-    // 手臂高过肘部且至少达到胸部位置（肩下方 0.55 肩宽以内）才算抬手
     if (elbow && wrist.y < elbow.y - sw * 0.08 && wrist.y < shoulder.y + sw * 0.55) return true;
     return false;
   }

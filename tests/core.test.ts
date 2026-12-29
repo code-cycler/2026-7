@@ -8,6 +8,8 @@ import {
   OneEuroFilter1D,
   SideVoter,
   assignStablePersonIds,
+  detectFramingMode,
+  inferSideWithSpatialFallback,
   isWristRaisedNormalized,
   matchHandsToPoses,
 } from '../src/vision/trackingMath.ts';
@@ -249,4 +251,66 @@ test('SideVoter ignores single-frame flip noise', () => {
   voter.vote('Left', 0.85);
   // 单帧背面翻掌误判 Right，结果仍保持 Left
   assert.equal(voter.vote('Right', 0.78), 'Left');
+});
+
+test('detectFramingMode accurately separates seated, standing, and hands-only scenes', () => {
+  // 无人体 → 仅双手
+  assert.equal(detectFramingMode([], false, false), 'hands-only');
+
+  // 超近景大肩宽 + 无髋无肘 → 仅双手
+  const closeUp: PersonPose = {
+    personIndex: 0,
+    landmarks: [],
+    shoulderWidth: 0.78,
+    leftShoulder: { x: 0.12, y: 0.7 },
+    rightShoulder: { x: 0.88, y: 0.7 },
+  };
+  assert.equal(detectFramingMode([closeUp], false, false), 'hands-only');
+
+  // 坐姿近景：可见肩线在中下部、无髋部 → 坐姿
+  const seated: PersonPose = {
+    personIndex: 0,
+    landmarks: [],
+    shoulderWidth: 0.62,
+    leftShoulder: { x: 0.2, y: 0.56 },
+    rightShoulder: { x: 0.8, y: 0.56 },
+  };
+  assert.equal(detectFramingMode([seated], false, true), 'seated');
+
+  // 站姿：可见髋部 → 站姿
+  const standing: PersonPose = {
+    personIndex: 0,
+    landmarks: [],
+    shoulderWidth: 0.52,
+    leftShoulder: { x: 0.24, y: 0.36 },
+    rightShoulder: { x: 0.76, y: 0.36 },
+  };
+  assert.equal(detectFramingMode([standing], true, true), 'standing');
+});
+
+test('inferSideWithSpatialFallback prevents motion-blur palm flips', () => {
+  // 镜像自拍模式下：手在画面极左（0.22），即使模型低置信度误判为 Right，应纠正为真实 Left
+  assert.equal(
+    inferSideWithSpatialFallback(0.22, 0.5, true, 'Right', 0.68, 'hands-only'),
+    'Left',
+  );
+  // 非镜像视频模式下：手在画面极左（0.22）对应真实 Right
+  assert.equal(
+    inferSideWithSpatialFallback(0.22, 0.5, false, 'Left', 0.68, 'seated'),
+    'Right',
+  );
+});
+
+test('isWristRaisedNormalized handles seated and hands-only low chest waves', () => {
+  const shoulder = { x: 0.2, y: 0.58 };
+  // 坐姿胸前挥手（y = 0.82，低于肩但仍在活跃挥手区）
+  assert.equal(
+    isWristRaisedNormalized(shoulder, undefined, { x: 0.25, y: 0.82 }, 0.62, false, 'seated', 0.2),
+    true,
+  );
+  // 仅双手超近景：手在 y = 0.91 挥舞依然稳定贴 6/7
+  assert.equal(
+    isWristRaisedNormalized(undefined, undefined, { x: 0.3, y: 0.91 }, 0.2, false, 'hands-only', 0.1),
+    true,
+  );
 });

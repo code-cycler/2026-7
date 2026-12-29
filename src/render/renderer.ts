@@ -590,7 +590,10 @@ export class SceneRenderer {
       const tx = h.anchor.x * width;
       const ty = h.anchor.y * height;
       const person = frame.persons.find((p) => p.personIndex === h.personIndex);
-      const shoulderFactor = person ? Math.max(0.78, Math.min(1.45, person.shoulderWidth / 0.2)) : 1;
+      // 竖屏近景/坐姿下 shoulderWidth 常达 0.6–0.78，柔和映射避免 6/7 贴纸过大遮脸
+      const shoulderFactor = person
+        ? Math.max(0.82, Math.min(1.16, 0.78 + person.shoulderWidth * 0.52))
+        : 1.0;
       // 挥舞速度越快，贴纸带一点弹性拉伸缩放与速度微倾
       const speedBoost = Math.min(0.18, Math.abs(h.vy) * 0.045);
       const targetScale = h.raised ? (1 + intensity * 0.14 + speedBoost) * shoulderFactor : 0;

@@ -291,7 +291,14 @@ export class ParticleSystem {
         list = [];
         this.trails.set(h.id, list);
       }
-      list.push({ x: h.anchor.x * width, y: h.anchor.y * height, t: nowMs, label: h.label });
+      const nx = h.anchor.x * width;
+      const ny = h.anchor.y * height;
+      const prevNode = list[list.length - 1];
+      // 防瞬移飞线：单帧跳变超过屏宽 28% 时重置该手拖尾，避免极速交叉时拉出横穿脸部的长线
+      if (prevNode && Math.hypot(nx - prevNode.x, ny - prevNode.y) > width * 0.28) {
+        list.length = 0;
+      }
+      list.push({ x: nx, y: ny, t: nowMs, label: h.label });
       while (list.length > 0 && nowMs - list[0].t > TRAIL_MAX_AGE_MS) {
         list.shift();
       }

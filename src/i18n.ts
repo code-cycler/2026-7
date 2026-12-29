@@ -50,6 +50,11 @@ export interface Translations {
   videoLoadedToast: string;
   videoLoadFailToast: string;
   videoUnsupportedHint: string;
+  framingLabel: string;
+  framingAuto: string;
+  framingSeated: string;
+  framingStanding: string;
+  framingHandsOnly: string;
   dockSimCountdown: string;
   dockSimJump: string;
   dockSimReset: string;
@@ -184,6 +189,11 @@ const ZH: Translations = {
   videoLoadedToast: '已导入本地视频，正在识别肢体与左右手！',
   videoLoadFailToast: '无法播放该视频格式，请尝试 MP4 或 WebM',
   videoUnsupportedHint: '纯本地处理视频，不会上传服务器',
+  framingLabel: '拍摄模式',
+  framingAuto: '自动',
+  framingSeated: '坐姿',
+  framingStanding: '站姿',
+  framingHandsOnly: '仅双手',
   dockSimCountdown: '模拟跨年',
   dockSimJump: '直达 2027',
   dockSimReset: '恢复实时',
@@ -336,6 +346,11 @@ const EN: Translations = {
   videoLoadedToast: 'Video loaded — tracking hands locally!',
   videoLoadFailToast: 'Unable to play this video. Try MP4 or WebM.',
   videoUnsupportedHint: 'Video stays local on your device — never uploaded',
+  framingLabel: 'Shot Mode',
+  framingAuto: 'Auto',
+  framingSeated: 'Seated',
+  framingStanding: 'Standing',
+  framingHandsOnly: 'Hands Only',
   dockSimCountdown: 'Sim NYE',
   dockSimJump: 'Jump 2027',
   dockSimReset: 'Live Time',

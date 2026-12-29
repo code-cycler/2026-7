@@ -4,12 +4,23 @@ import {
   PoseLandmarker,
   type NormalizedLandmark,
 } from '@mediapipe/tasks-vision';
-import type { HandLabel, HandState, MappingMode, PersonPose, Point2D, TrackingFrame } from '../types.ts';
+import type {
+  DetectedFraming,
+  FramingMode,
+  HandLabel,
+  HandState,
+  MappingMode,
+  PersonPose,
+  Point2D,
+  TrackingFrame,
+} from '../types.ts';
 import {
   OneEuroFilter1D,
   OneEuroFilter2D,
   SideVoter,
   assignStablePersonIds,
+  detectFramingMode,
+  inferSideWithSpatialFallback,
   isWristRaisedNormalized,
   matchHandsToPoses,
   pointDist,
@@ -23,8 +34,9 @@ const POSE_MODEL_URL =
 const HAND_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
-const MIN_POSE_VISIBILITY = 0.35;
-const COASTING_MAX_MS = 150;
+// 放宽可见度与延续窗口：专治厚羽绒服遮挡 + 快速甩手运动模糊
+const MIN_POSE_VISIBILITY = 0.24;
+const COASTING_MAX_MS = 260;
 
 interface PrevHandRecord {
   wrist: Point2D;
@@ -52,6 +64,8 @@ export interface TrackerOptions {
   maxPeople: number;
   mirror: boolean;
   mappingMode: MappingMode;
+  /** 拍摄模式：自动 / 坐姿 / 站姿 / 仅双手 */
+  framingMode?: FramingMode;
   /** 两次视觉模型推理的最小间隔（毫秒），默认 ~32ms (≈30 FPS) */
   minDetectIntervalMs?: number;
 }
@@ -96,6 +110,9 @@ export class VisionTracker {
   private prevHands = new Map<string, PrevHandRecord>();
   private trackedPersons: TrackedPersonCenter[] = [];
   private nextPersonIdRef = { value: 0 };
+  private lastFraming: DetectedFraming = 'standing';
+  private framingStableCount = 0;
+  private pendingFraming: DetectedFraming = 'standing';
   private lastVideoTime = -1;
   private lastDetectMs = 0;
   private smoothFps = 0;
@@ -163,18 +180,18 @@ export class VisionTracker {
         baseOptions: { modelAssetPath: POSE_MODEL_URL, delegate: 'GPU' },
         runningMode: 'VIDEO',
         numPoses,
-        minPoseDetectionConfidence: 0.48,
-        minPosePresenceConfidence: 0.42,
-        minTrackingConfidence: 0.38,
+        minPoseDetectionConfidence: 0.38,
+        minPosePresenceConfidence: 0.35,
+        minTrackingConfidence: 0.32,
       });
     } catch {
       return await PoseLandmarker.createFromOptions(vision, {
         baseOptions: { modelAssetPath: POSE_MODEL_URL, delegate: 'CPU' },
         runningMode: 'VIDEO',
         numPoses,
-        minPoseDetectionConfidence: 0.48,
-        minPosePresenceConfidence: 0.42,
-        minTrackingConfidence: 0.38,
+        minPoseDetectionConfidence: 0.38,
+        minPosePresenceConfidence: 0.35,
+        minTrackingConfidence: 0.32,
       });
     }
   }
@@ -188,18 +205,19 @@ export class VisionTracker {
         baseOptions: { modelAssetPath: HAND_MODEL_URL, delegate: 'GPU' },
         runningMode: 'VIDEO',
         numHands,
-        minHandDetectionConfidence: 0.46,
-        minHandPresenceConfidence: 0.4,
-        minTrackingConfidence: 0.38,
+        // 降低手部检测/追踪门槛，大幅提升高速上下挥舞产生运动模糊时的检出率
+        minHandDetectionConfidence: 0.3,
+        minHandPresenceConfidence: 0.28,
+        minTrackingConfidence: 0.25,
       });
     } catch {
       return await HandLandmarker.createFromOptions(vision, {
         baseOptions: { modelAssetPath: HAND_MODEL_URL, delegate: 'CPU' },
         runningMode: 'VIDEO',
         numHands,
-        minHandDetectionConfidence: 0.46,
-        minHandPresenceConfidence: 0.4,
-        minTrackingConfidence: 0.38,
+        minHandDetectionConfidence: 0.3,
+        minHandPresenceConfidence: 0.28,
+        minTrackingConfidence: 0.25,
       });
     }
   }
@@ -277,23 +295,48 @@ export class VisionTracker {
 
     const persons: PersonPose[] = rawPoses.map((lmList, idx) => {
       const pts = lmList.map((lm) => mapPoint(lm, opts.mirror));
-      const leftShoulder = isVisible(lmList[11], 0.3) ? pts[11] : undefined;
-      const rightShoulder = isVisible(lmList[12], 0.3) ? pts[12] : undefined;
+      const leftShoulder = isVisible(lmList[11], 0.24) ? pts[11] : undefined;
+      const rightShoulder = isVisible(lmList[12], 0.24) ? pts[12] : undefined;
       const shoulderWidth =
-        leftShoulder && rightShoulder ? Math.max(0.08, pointDist(leftShoulder, rightShoulder)) : 0.18;
+        leftShoulder && rightShoulder ? Math.max(0.08, pointDist(leftShoulder, rightShoulder)) : 0.22;
       return {
         personIndex: assignedIds[idx],
         landmarks: pts,
         shoulderWidth,
-        nose: isVisible(lmList[0], 0.3) ? pts[0] : undefined,
+        nose: isVisible(lmList[0], 0.25) ? pts[0] : undefined,
         leftShoulder,
         rightShoulder,
-        leftElbow: isVisible(lmList[13], 0.32) ? pts[13] : undefined,
-        rightElbow: isVisible(lmList[14], 0.32) ? pts[14] : undefined,
+        leftElbow: isVisible(lmList[13], 0.22) ? pts[13] : undefined,
+        rightElbow: isVisible(lmList[14], 0.22) ? pts[14] : undefined,
         leftWrist: isVisible(lmList[15], MIN_POSE_VISIBILITY) ? pts[15] : undefined,
         rightWrist: isVisible(lmList[16], MIN_POSE_VISIBILITY) ? pts[16] : undefined,
       };
     });
+
+    // 自动识别或锁定当前拍摄场景（坐姿 / 站姿 / 仅双手）
+    let activeFraming: DetectedFraming;
+    if (opts.framingMode && opts.framingMode !== 'auto') {
+      activeFraming = opts.framingMode;
+      this.lastFraming = activeFraming;
+    } else {
+      const firstRaw = rawPoses[0];
+      // PoseLandmarker 对裁出底边的髋部仍可能猜测中等 visibility，需同时校验 y <= 0.94 真的入镜
+      const isHipInFrame = (lm: NormalizedLandmark | undefined) =>
+        Boolean(lm && isVisible(lm, 0.55) && lm.y <= 0.94);
+      const hasVisibleHips = Boolean(firstRaw && (isHipInFrame(firstRaw[23]) || isHipInFrame(firstRaw[24])));
+      const hasVisibleElbows = Boolean(firstRaw && (isVisible(firstRaw[13], 0.32) || isVisible(firstRaw[14], 0.32)));
+      const detected = detectFramingMode(persons, hasVisibleHips, hasVisibleElbows);
+      if (detected === this.pendingFraming) {
+        this.framingStableCount += 1;
+        if (this.framingStableCount >= 4) {
+          this.lastFraming = detected;
+        }
+      } else {
+        this.pendingFraming = detected;
+        this.framingStableCount = 1;
+      }
+      activeFraming = this.lastFraming;
+    }
 
     // 2) 全局最小代价二分匹配：同时融合空间距离、历史上一帧粘性与高置信度 HandLandmarker 左右提示
     const detectedHands = handResult.landmarks ?? [];
@@ -309,8 +352,21 @@ export class VisionTracker {
       mappedHandPts[i] = pts;
       // MediaPipe 在原始未镜像自拍帧中返回的 categoryName 与真实解剖左右手相反
       const rawCat = handednessArr[i]?.[0]?.categoryName ?? 'Right';
-      const hintSide: 'Left' | 'Right' = rawCat === 'Left' ? 'Right' : 'Left';
+      const rawHintSide: 'Left' | 'Right' = rawCat === 'Left' ? 'Right' : 'Left';
       const hintScore = handednessArr[i]?.[0]?.score ?? 0.5;
+      // 计算当前人体或屏幕中线，对低置信度模糊帧用空间左右兜底防翻掌反转
+      const primaryCenterX =
+        persons[0]?.leftShoulder && persons[0]?.rightShoulder
+          ? (persons[0].leftShoulder.x + persons[0].rightShoulder.x) * 0.5
+          : persons[0]?.nose?.x ?? 0.5;
+      const hintSide = inferSideWithSpatialFallback(
+        pts[0].x,
+        primaryCenterX,
+        opts.mirror,
+        rawHintSide,
+        hintScore,
+        activeFraming,
+      );
       candidates.push({
         index: i,
         wrist: pts[0],
@@ -354,7 +410,7 @@ export class VisionTracker {
         y: Math.max(0.06, palmCenter.y - 0.012),
       };
 
-      const match = matchByHandIdx.get(cand.index);
+      const match = activeFraming === 'hands-only' ? undefined : matchByHandIdx.get(cand.index);
       let personIndex = 0;
       let side: 'Left' | 'Right' = cand.hintSide;
       let person: PersonPose | undefined;
@@ -401,19 +457,24 @@ export class VisionTracker {
       const anchor = prev.anchorFilter.filter(rawAnchor, nowMs);
       const angle = prev.angleFilter.filter(rawAngle, nowMs);
 
-      const raised = person
-        ? isWristRaisedNormalized(
-            side === 'Left' ? person.leftShoulder : person.rightShoulder,
-            side === 'Left' ? person.leftElbow : person.rightElbow,
-            wrist,
-            person.shoulderWidth,
-            prev.raised,
-          )
-        : wrist.y < (prev.raised ? 0.9 : 0.84);
-
       const rawVy = (wrist.y - prev.wrist.y) / dtSec;
       const clampedVy = Math.max(-5.5, Math.min(5.5, rawVy));
       const vy = prev.lastSeenMs === nowMs ? clampedVy : prev.vy * 0.42 + clampedVy * 0.58;
+
+      const raised =
+        activeFraming === 'hands-only'
+          ? wrist.y < (prev.raised ? 0.985 : 0.96)
+          : person
+            ? isWristRaisedNormalized(
+                side === 'Left' ? person.leftShoulder : person.rightShoulder,
+                side === 'Left' ? person.leftElbow : person.rightElbow,
+                wrist,
+                person.shoulderWidth,
+                prev.raised,
+                activeFraming,
+                Math.abs(vy),
+              )
+            : wrist.y < (prev.raised ? 0.96 : 0.93);
 
       const label = sideToLabel(side, opts.mappingMode);
 
@@ -491,8 +552,16 @@ export class VisionTracker {
         const clampedVy = Math.max(-5.5, Math.min(5.5, rawVy));
         const vy = prev.vy * 0.42 + clampedVy * 0.58;
 
-        const raised = isWristRaisedNormalized(pair.shoulder, pair.elbow, w, p.shoulderWidth, prev.raised);
-        const movingFast = Math.abs(vy) > 0.45;
+        const raised = isWristRaisedNormalized(
+          pair.shoulder,
+          pair.elbow,
+          w,
+          p.shoulderWidth,
+          prev.raised,
+          activeFraming,
+          Math.abs(vy),
+        );
+        const movingFast = Math.abs(vy) > 0.34;
         if (!raised && !movingFast) continue;
 
         const label = sideToLabel(pair.side, opts.mappingMode);
@@ -562,6 +631,7 @@ export class VisionTracker {
       timestamp: nowMs,
       fps: this.smoothFps,
       status: this.statusText,
+      framing: activeFraming,
     };
     this.lastFrame = frame;
     return frame;

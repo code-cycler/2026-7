@@ -38,6 +38,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   simulateMode: 'auto',
   yearPlacement: 'left-mid',
   perfMode: 'auto',
+  framingMode: 'auto',
 };
 
 function loadSettings(): AppSettings {
@@ -228,6 +229,15 @@ function createAppMarkup(t: Translations): string {
             <div class="control-row">
               <span id="lbl-opt-rhythm">${t.optRhythm}</span>
               <button class="toggle" id="tog-rhythm" type="button"></button>
+            </div>
+            <div class="control-row">
+              <span id="lbl-framing-mode">${t.framingLabel}</span>
+              <div class="chip-grid">
+                <button class="chip-btn" data-framing="auto" type="button">${t.framingAuto}</button>
+                <button class="chip-btn" data-framing="seated" type="button">${t.framingSeated}</button>
+                <button class="chip-btn" data-framing="standing" type="button">${t.framingStanding}</button>
+                <button class="chip-btn" data-framing="hands-only" type="button">${t.framingHandsOnly}</button>
+              </div>
             </div>
             <div class="control-row">
               <span id="lbl-perf-mode">${t.perfModeLabel}</span>
@@ -457,12 +467,26 @@ class SixSevenApp {
     setText('lbl-opt-trails', t.optTrails);
     setText('lbl-opt-rhythm', t.optRhythm);
     setText('lbl-opt-reset', t.optResetScore);
+    setText('lbl-framing-mode', t.framingLabel);
+    const framingLabels: Record<string, string> = {
+      auto: t.framingAuto,
+      seated: t.framingSeated,
+      standing: t.framingStanding,
+      'hands-only': t.framingHandsOnly,
+    };
+    this.drawer.querySelectorAll<HTMLButtonElement>('[data-framing]').forEach((b) => {
+      const k = b.dataset.framing;
+      if (k && framingLabels[k]) b.textContent = framingLabels[k];
+    });
     setText('lbl-perf-mode', t.perfModeLabel);
     const perfLabels: Record<string, string> = {
       auto: t.perfAuto,
       high: t.perfHigh,
       eco: t.perfEco,
     };
+    this.drawer.querySelectorAll<HTMLButtonElement>('[data-framing]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.framing === this.settings.framingMode);
+    });
     this.drawer.querySelectorAll<HTMLButtonElement>('[data-perf]').forEach((b) => {
       const k = b.dataset.perf;
       if (k && perfLabels[k]) b.textContent = perfLabels[k];
@@ -527,11 +551,20 @@ class SixSevenApp {
       return this.demo.isAutoWave() ? t.demoStatusAuto : t.demoStatusManual;
     }
     if (!this.vision.isReady()) return frame.status;
+    const framingTag =
+      frame.framing === 'seated'
+        ? t.framingSeated
+        : frame.framing === 'standing'
+          ? t.framingStanding
+          : frame.framing === 'hands-only'
+            ? t.framingHandsOnly
+            : '';
+    const prefix = framingTag ? `${framingTag} · ` : '';
     if (frame.persons.length > 0) {
-      return t.visionTrackingPeople(frame.persons.length, frame.hands.length);
+      return `${prefix}${t.visionTrackingPeople(frame.persons.length, frame.hands.length)}`;
     }
     if (frame.hands.length > 0) {
-      return t.visionTrackingHands(frame.hands.length);
+      return `${prefix}${t.visionTrackingHands(frame.hands.length)}`;
     }
     return t.visionPromptRaise;
   }
@@ -739,6 +772,14 @@ class SixSevenApp {
       btn.addEventListener('click', () => {
         const mode = btn.dataset.sim as SimulationState['mode'];
         this.setSimulationMode(mode);
+      });
+    });
+
+    this.drawer.querySelectorAll<HTMLButtonElement>('[data-framing]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.settings.framingMode = btn.dataset.framing as AppSettings['framingMode'];
+        saveSettings(this.settings);
+        this.syncUiFromSettings();
       });
     });
 
@@ -1184,6 +1225,9 @@ class SixSevenApp {
     document.documentElement.style.setProperty('--secondary', palette.secondary);
     document.documentElement.style.setProperty('--accent', palette.accent);
 
+    this.drawer.querySelectorAll<HTMLButtonElement>('[data-framing]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.framing === this.settings.framingMode);
+    });
     this.drawer.querySelectorAll<HTMLButtonElement>('[data-perf]').forEach((b) => {
       b.classList.toggle('active', b.dataset.perf === this.settings.perfMode);
     });
@@ -1333,6 +1377,7 @@ class SixSevenApp {
         maxPeople: this.settings.maxPeople,
         mirror: this.settings.mirror,
         mappingMode: this.settings.mappingMode,
+        framingMode: this.settings.framingMode,
         minDetectIntervalMs: lowFx ? 48 : 32,
       });
     } else if (this.mode === 'demo') {
