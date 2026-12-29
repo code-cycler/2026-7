@@ -653,11 +653,13 @@ export class SceneRenderer {
     lowFx: boolean,
   ): void {
     const activeIds = new Set<string>();
-    // 速度自适应跟手系数：慢动顺滑防抖，高速挥舞近乎瞬时零滞后吸附
-    const basePosRate = 34 + Math.min(36, intensity * 36);
-    const posSmoothRate = 1 - Math.exp(-basePosRate * dt);
-    const angleSmoothRate = 1 - Math.exp(-32 * dt);
-    const scaleSmoothRate = 1 - Math.exp(-28 * dt);
+    // 速度自适应跟手系数（上下优先）：
+    // X 轴稳如磐石抑制左右乱飘；Y 轴极速吸附跟住上下挥舞
+    const xSmoothRate = 1 - Math.exp(-16 * dt);
+    const baseYRate = 42 + Math.min(38, intensity * 38);
+    const ySmoothRate = 1 - Math.exp(-baseYRate * dt);
+    const angleSmoothRate = 1 - Math.exp(-26 * dt);
+    const scaleSmoothRate = 1 - Math.exp(-26 * dt);
 
     for (const h of frame.hands) {
       activeIds.add(h.id);
@@ -677,8 +679,8 @@ export class SceneRenderer {
 
       const existing = this.stickers.get(h.id);
       if (existing && Number.isFinite(tx) && Number.isFinite(ty)) {
-        existing.x += (tx - existing.x) * posSmoothRate;
-        existing.y += (ty - existing.y) * posSmoothRate;
+        existing.x += (tx - existing.x) * xSmoothRate;
+        existing.y += (ty - existing.y) * ySmoothRate;
         existing.angle += (targetAngle - existing.angle) * angleSmoothRate;
         existing.scale += (targetScale - existing.scale) * scaleSmoothRate;
         existing.alpha += ((h.raised ? 1 : 0) - existing.alpha) * (1 - Math.exp(-16 * dt));

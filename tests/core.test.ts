@@ -381,6 +381,9 @@ test('isOutlierJump and predictPointWithDamping prevent flying 6/7 artifacts', (
   // NaN 免疫校验
   const safe = predictPointWithDamping({ x: Number.NaN, y: 0.5 }, Number.NaN, Number.NaN, Number.NaN, 10);
   assert.ok(Number.isFinite(safe.x) && Number.isFinite(safe.y));
+  // 上下优先断言：相同初速度下，Y 轴预测位移应显著大于 X 轴，防止左右乱飘
+  const vp = predictPointWithDamping({ x: 0.5, y: 0.5 }, 2.5, -2.5, 0.04, 10, true);
+  assert.ok(Math.abs(vp.y - 0.5) > Math.abs(vp.x - 0.5) * 2.5, 'Vertical prediction should strongly dominate horizontal');
   // 边缘安全吸附校验：配合居中缩小缓冲带，允许略微超出视频边缘 (-0.06..1.06)
   assert.deepEqual(clampToVisibleEdge({ x: -0.1, y: 1.2 }), { x: -0.06, y: 1.05 });
 });

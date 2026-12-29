@@ -58,9 +58,20 @@ export class OneEuroFilter2D {
   private fx: OneEuroFilter1D;
   private fy: OneEuroFilter1D;
 
-  constructor(minCutoff = 1.6, beta = 0.08, dCutoff = 1.0) {
-    this.fx = new OneEuroFilter1D(minCutoff, beta, dCutoff);
-    this.fy = new OneEuroFilter1D(minCutoff, beta, dCutoff);
+  /**
+   * 支持各向异性滤波（67 动作默认上下优先）：
+   * - X 轴（水平）默认低截止频率稳住，防止左右乱飘
+   * - Y 轴（垂直）默认高截止频率+高速度增益，上下挥舞极致跟手
+   */
+  constructor(
+    minCutoffX = 0.9,
+    betaX = 0.08,
+    minCutoffY = 2.8,
+    betaY = 0.55,
+    dCutoff = 1.4,
+  ) {
+    this.fx = new OneEuroFilter1D(minCutoffX, betaX, dCutoff);
+    this.fy = new OneEuroFilter1D(minCutoffY, betaY, dCutoff);
   }
 
   filter(pt: Point2D, nowMs: number): Point2D {
@@ -145,10 +156,10 @@ export function dedupeHandsSpatial(
     for (const k of kept) {
       // 多人肩并肩时，不同人的异侧手可能靠得比较近；仅对同人重复或极近重叠执行强去重
       const effectiveMinDist =
-        !enforceSinglePair && h.personIndex !== k.personIndex ? minDist * 0.52 : minDist;
+        !enforceSinglePair && h.personIndex !== k.personIndex ? minDist * 0.42 : minDist;
       if (
         pointDist(h.anchor, k.anchor) < effectiveMinDist ||
-        pointDist(h.wrist, k.wrist) < effectiveMinDist * 0.85
+        pointDist(h.wrist, k.wrist) < effectiveMinDist * 0.8
       ) {
         tooClose = true;
         break;
@@ -166,9 +177,9 @@ function finiteOr(v: number, fallback = 0): number {
 }
 
 /**
- * 带阻尼的恒速前向预测：
- * - 用于 30 FPS 视觉推理之间的 60 FPS 渲染补帧，让 6/7 提前咬住手部运动，极度跟手
- * - 也用于极短时间运动模糊漏检延续（速度按指数快速衰减，绝不飞出屏幕）
+ * 带阻尼的恒速前向预测（默认「上下优先」抑制水平漂移）：
+ * - X 轴施加更强阻尼与单步限幅（<=0.025），避免左右乱飘
+ * - Y 轴保持饱满预测（<=0.095），上下交替挥舞极度跟手
  */
 export function predictPointWithDamping(
   pt: Point2D,
@@ -176,16 +187,17 @@ export function predictPointWithDamping(
   vy: number,
   dtSec: number,
   damping = 10,
+  verticalPriority = true,
 ): Point2D {
   const sx = finiteOr(pt.x, 0.5);
   const sy = finiteOr(pt.y, 0.5);
-  const svx = finiteOr(vx, 0);
+  const svx = finiteOr(vx, 0) * (verticalPriority ? 0.3 : 1);
   const svy = finiteOr(vy, 0);
   const safeDt = Math.max(0, Math.min(0.16, finiteOr(dtSec, 0)));
   const effectiveDt = damping > 0 ? (1 - Math.exp(-damping * safeDt)) / damping : safeDt;
-  // 单步预测最大位移限制在 0.09 以内，杜绝过冲飞走
-  const dx = Math.max(-0.09, Math.min(0.09, svx * effectiveDt));
-  const dy = Math.max(-0.09, Math.min(0.09, svy * effectiveDt));
+  const maxDx = verticalPriority ? 0.025 : 0.09;
+  const dx = Math.max(-maxDx, Math.min(maxDx, svx * effectiveDt));
+  const dy = Math.max(-0.095, Math.min(0.095, svy * effectiveDt));
   // 配合视频居中缩小留出的暗场缓冲带：允许 6/7 略微超出视频边缘 (-0.06..1.06) 继续追踪预测！
   return {
     x: Math.max(-0.06, Math.min(1.06, sx + dx)),
