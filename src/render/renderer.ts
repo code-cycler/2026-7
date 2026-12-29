@@ -855,8 +855,8 @@ export class SceneRenderer {
         ctx.fillText(st.label, 0, 0);
       }
 
-      // 多人同框时才显示 P1/P2/P3 小角标，默认单人保持极致干净（画面直观呈 [202] [6] [7]）
-      if (frame.persons.length > 1) {
+      // 多人同框时显示 P1/P2/P3 小角标（同时参考手数，避免 Pose 漏人时隐藏多人编号）
+      if (peopleCount > 1) {
         const badgeText = `P${st.personIndex + 1}`;
         ctx.shadowBlur = 0;
         ctx.font = '800 13px "Orbitron", system-ui, sans-serif';

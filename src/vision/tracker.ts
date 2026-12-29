@@ -879,6 +879,15 @@ export class VisionTracker {
     }
     for (const [k, rec] of this.prevHands.entries()) {
       if (activeHandIds.has(k) || seenCoastingKeys.has(k)) continue;
+      // 若附近 0.10 范围内已有本帧新检测到的真实手掌，不再重复延续旧桶避免出现第 4 个幽灵人
+      let coveredByActive = false;
+      for (let i = 0; i < hands.length; i++) {
+        if (pointDist(hands[i].anchor, rec.anchor) < 0.1 || pointDist(hands[i].wrist, rec.wrist) < 0.1) {
+          coveredByActive = true;
+          break;
+        }
+      }
+      if (coveredByActive) continue;
       const ageMs = nowMs - rec.lastSeenMs;
       // 手在画面边缘（刚甩出画外）时使用更长的保持窗口，避免 6/7 在边缘一闪一闪
       const isNearEdge =
@@ -961,7 +970,7 @@ export class VisionTracker {
     const finalHands = enforceSinglePair
       ? dedupeHandsSpatial(hands, 0.13, true)
       : hands.length >= 3
-        ? groupHandsByHorizontalPairs(hands, opts.mappingMode, yearIsLeft, 0.055)
+        ? groupHandsByHorizontalPairs(hands, opts.mappingMode, yearIsLeft, 0.095)
         : dedupeHandsSpatial(hands, 0.1, false);
 
     const effectivePeople =
