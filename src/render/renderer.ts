@@ -64,6 +64,46 @@ export interface RenderInput {
   lowFx?: boolean;
 }
 
+export interface VideoRect {
+  dx: number;
+  dy: number;
+  dw: number;
+  dh: number;
+}
+
+/**
+ * 计算视频在画布内的真实绘制矩形：
+ * - 优先适应视频宽度（fit-width），保证三人横屏视频在竖屏/方屏下完整显示不被裁掉两侧
+ * - 当竖屏视频放进极矮宽屏时，自动回退等比 contain，避免头脚和双手被裁切
+ */
+export function computeVideoRect(
+  canvasW: number,
+  canvasH: number,
+  videoW: number,
+  videoH: number,
+): VideoRect {
+  if (videoW <= 0 || videoH <= 0 || canvasW <= 0 || canvasH <= 0) {
+    return { dx: 0, dy: 0, dw: canvasW, dh: canvasH };
+  }
+  const fitWidthScale = canvasW / videoW;
+  let dw = canvasW;
+  let dh = videoH * fitWidthScale;
+
+  // 若按宽度缩放后高度远超画布（>115%），切换等比完整容纳，确保双手和头部都在画面内
+  if (dh > canvasH * 1.15) {
+    const containScale = Math.min(canvasW / videoW, canvasH / videoH);
+    dw = videoW * containScale;
+    dh = videoH * containScale;
+  }
+
+  return {
+    dx: (canvasW - dw) * 0.5,
+    dy: (canvasH - dh) * 0.5,
+    dw,
+    dh,
+  };
+}
+
 export class SceneRenderer {
   private stickers = new Map<string, SmoothedSticker>();
   private grainCanvas: HTMLCanvasElement | null = null;
@@ -122,6 +162,13 @@ export class SceneRenderer {
     const targetFlip = isCelebration ? 1 : 0;
     this.yearFlipProgress += (targetFlip - this.yearFlipProgress) * Math.min(1, dt * 4.5);
 
+    // 计算当前帧视频真实矩形（演示模式铺满整个画布；摄像头/导入视频优先适应宽度并对齐所有识别点）
+    const hasVideo =
+      frame.source !== 'demo' && Boolean(video && video.readyState >= 2 && video.videoWidth > 0);
+    const vRect: VideoRect = hasVideo && video
+      ? computeVideoRect(width, height, video.videoWidth, video.videoHeight)
+      : { dx: 0, dy: 0, dw: width, dh: height };
+
     ctx.save();
     try {
       // 轻微震屏（仅爆发瞬间）
@@ -131,15 +178,15 @@ export class SceneRenderer {
         ctx.translate(sx, sy);
       }
 
-      // 1. 视频底图 / 演示氛围背景 + 暗场滤镜
-      this.drawBackdrop(ctx, width, height, video, frame.source === 'demo', settings, palette, timeSec, wave.intensity, lowFx);
+      // 1. 视频底图（优先适应宽度 + 暗场延展衬底） / 演示氛围背景
+      this.drawBackdrop(ctx, width, height, video, vRect, frame.source === 'demo', settings, palette, timeSec, wave.intensity, lowFx);
 
       // 2. 暗角与狂欢霓虹光边
       this.drawVignetteAndEdges(ctx, width, height, palette, wave.intensity, isCelebration, beatPulse, lowFx);
 
-      // 3. 荧光骨架与手掌连线（批量绘制，零 shadowBlur）
+      // 3. 荧光骨架与手掌连线（精确映射至视频矩形 vRect）
       if (settings.showSkeleton) {
-        this.drawSkeletons(ctx, width, height, frame.persons, frame.hands, palette, wave.intensity);
+        this.drawSkeletons(ctx, vRect, frame.persons, frame.hands, palette, wave.intensity);
       }
 
       // 4. 手部霓虹拖尾
@@ -166,8 +213,8 @@ export class SceneRenderer {
         lowFx,
       );
 
-      // 7. 手部超大号「6」/「7」弹性艺术字贴纸
-      this.drawHandStickers(ctx, width, height, frame, settings, palette, font, nowMs, dt, wave.intensity, lowFx);
+      // 7. 手部超大号「6」/「7」弹性艺术字贴纸（精确映射至视频矩形 vRect，彻底消除比例错位！）
+      this.drawHandStickers(ctx, width, height, vRect, frame, settings, palette, font, nowMs, dt, wave.intensity, lowFx);
 
       // 9. 顶部当前时间 + 距跨年倒数（纯净拍摄模式下依然保留用户需求的核心时间与 202）
       this.drawTopClock(ctx, width, height, clock, palette, font, settings.hideUi, t, lowFx);
@@ -205,6 +252,7 @@ export class SceneRenderer {
     width: number,
     height: number,
     video: HTMLVideoElement | null,
+    vRect: VideoRect,
     isDemo: boolean,
     settings: AppSettings,
     palette: ColorTheme,
@@ -212,21 +260,24 @@ export class SceneRenderer {
     intensity: number,
     lowFx: boolean,
   ): void {
-    // 先铺底色
-    ctx.fillStyle = '#07070d';
+    // 先铺底色（主题暗场渐变衬底，优先适应视频宽度时的上下/左右留白更有氛围感）
+    const bgGrad = ctx.createRadialGradient(
+      width * 0.5,
+      height * 0.5,
+      Math.min(width, height) * 0.15,
+      width * 0.5,
+      height * 0.5,
+      Math.max(width, height) * 0.78,
+    );
+    bgGrad.addColorStop(0, this.hexToRgba(palette.glow, 0.14 + intensity * 0.1));
+    bgGrad.addColorStop(1, '#06060b');
+    ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, width, height);
 
     const hasVideo = !isDemo && video && video.readyState >= 2 && video.videoWidth > 0;
 
     if (hasVideo) {
-      // 计算 cover 裁剪比例
-      const vw = video.videoWidth;
-      const vh = video.videoHeight;
-      const scale = Math.max(width / vw, height / vh);
-      const dw = vw * scale;
-      const dh = vh * scale;
-      const dx = (width - dw) / 2;
-      const dy = (height - dh) / 2;
+      const { dx, dy, dw, dh } = vRect;
 
       ctx.save();
       // lowFx 下跳过全屏像素级 ctx.filter，改用下面轻量遮罩，大幅降低手机 GPU/CPU 开销
@@ -260,31 +311,31 @@ export class SceneRenderer {
 
       // 叠加主题暗场色罩让 67 霓虹字炸裂跳出来
       if (settings.filterMode === 'dark-neon') {
-        ctx.fillStyle = lowFx ? 'rgba(8, 6, 18, 0.56)' : palette.bgTint;
-        ctx.fillRect(0, 0, width, height);
+        ctx.fillStyle = lowFx ? 'rgba(8, 6, 18, 0.5)' : palette.bgTint;
+        ctx.fillRect(dx, dy, dw, dh);
       } else if (settings.filterMode === 'vaporwave') {
         const grad = ctx.createLinearGradient(0, 0, width, height);
         grad.addColorStop(0, lowFx ? 'rgba(255, 46, 151, 0.32)' : 'rgba(255, 46, 151, 0.24)');
         grad.addColorStop(1, lowFx ? 'rgba(0, 229, 255, 0.32)' : 'rgba(0, 229, 255, 0.26)');
         ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, width, height);
+        ctx.fillRect(dx, dy, dw, dh);
       } else if (settings.filterMode === 'thermal' && lowFx) {
         const grad = ctx.createLinearGradient(0, 0, width, height);
         grad.addColorStop(0, 'rgba(255, 0, 110, 0.28)');
         grad.addColorStop(1, 'rgba(0, 245, 255, 0.32)');
         ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, width, height);
+        ctx.fillRect(dx, dy, dw, dh);
       } else if (settings.filterMode === 'noir-grain') {
         if (lowFx) {
           ctx.fillStyle = 'rgba(10, 10, 14, 0.42)';
-          ctx.fillRect(0, 0, width, height);
+          ctx.fillRect(dx, dy, dw, dh);
         } else {
           const pat = ctx.createPattern(this.ensureGrainCanvas(), 'repeat');
           if (pat) {
             ctx.save();
             ctx.globalAlpha = 0.72;
             ctx.fillStyle = pat;
-            ctx.fillRect(0, 0, width, height);
+            ctx.fillRect(dx, dy, dw, dh);
             ctx.restore();
           }
         }
@@ -381,14 +432,14 @@ export class SceneRenderer {
 
   private drawSkeletons(
     ctx: CanvasRenderingContext2D,
-    width: number,
-    height: number,
+    vRect: VideoRect,
     persons: PersonPose[],
     hands: HandState[],
     palette: ColorTheme,
     intensity: number,
   ): void {
     if (persons.length === 0 && hands.length === 0) return;
+    const { dx, dy, dw, dh } = vRect;
     ctx.save();
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
@@ -403,8 +454,8 @@ export class SceneRenderer {
           const pb = lm[b];
           if (!pa || !pb) continue;
           if (pa.x < 0.01 || pa.x > 0.99 || pb.x < 0.01 || pb.x > 0.99) continue;
-          ctx.moveTo(pa.x * width, pa.y * height);
-          ctx.lineTo(pb.x * width, pb.y * height);
+          ctx.moveTo(dx + pa.x * dw, dy + pa.y * dh);
+          ctx.lineTo(dx + pb.x * dw, dy + pb.y * dh);
         }
       }
       ctx.strokeStyle = this.hexToRgba(palette.accent, 0.22 + intensity * 0.16);
@@ -423,7 +474,7 @@ export class SceneRenderer {
           if (!pt) continue;
           ctx.fillStyle = idx === 15 ? palette.primary : idx === 16 ? palette.secondary : '#ffffff';
           ctx.beginPath();
-          ctx.arc(pt.x * width, pt.y * height, idx >= 15 ? 6 : 4, 0, Math.PI * 2);
+          ctx.arc(dx + pt.x * dw, dy + pt.y * dh, idx >= 15 ? 6 : 4, 0, Math.PI * 2);
           ctx.fill();
         }
       }
@@ -437,8 +488,8 @@ export class SceneRenderer {
       for (const [a, b] of HAND_CONNECTIONS) {
         const pa = h.landmarks[a];
         const pb = h.landmarks[b];
-        ctx.moveTo(pa.x * width, pa.y * height);
-        ctx.lineTo(pb.x * width, pb.y * height);
+        ctx.moveTo(dx + pa.x * dw, dy + pa.y * dh);
+        ctx.lineTo(dx + pb.x * dw, dy + pb.y * dh);
       }
       ctx.strokeStyle = this.hexToRgba(color, 0.25);
       ctx.lineWidth = 6;
@@ -573,8 +624,9 @@ export class SceneRenderer {
 
   private drawHandStickers(
     ctx: CanvasRenderingContext2D,
-    width: number,
-    height: number,
+    _width: number,
+    _height: number,
+    vRect: VideoRect,
     frame: TrackingFrame,
     settings: AppSettings,
     palette: ColorTheme,
@@ -593,8 +645,9 @@ export class SceneRenderer {
 
     for (const h of frame.hands) {
       activeIds.add(h.id);
-      const tx = h.anchor.x * width;
-      const ty = h.anchor.y * height;
+      // 关键：精确映射到真实视频矩形 vRect，彻底消除横/竖屏比例不一致造成的贴纸偏移！
+      const tx = vRect.dx + h.anchor.x * vRect.dw;
+      const ty = vRect.dy + h.anchor.y * vRect.dh;
       const person = frame.persons.find((p) => p.personIndex === h.personIndex);
       // 竖屏近景/坐姿下 shoulderWidth 常达 0.6–0.78，柔和映射避免 6/7 贴纸过大遮脸
       const shoulderFactor = person
@@ -656,8 +709,12 @@ export class SceneRenderer {
 
       if (st.alpha <= 0.03 || st.scale <= 0.05) continue;
 
-      const baseDigitSize = Math.min(width, height) * 0.24 * settings.stickerScale;
-      const digitSize = Math.max(76, Math.min(250, baseDigitSize));
+      // 多人自动微缩贴纸 + 基于真实视频矩形尺寸计算，确保三人横屏 6 只手排成一排精致不互相遮挡！
+      const peopleCount = Math.max(1, frame.persons.length);
+      const crowdScale = peopleCount >= 3 ? 0.56 : peopleCount === 2 ? 0.74 : 1.0;
+      const refSpan = Math.min(vRect.dw, vRect.dh);
+      const baseDigitSize = refSpan * 0.24 * settings.stickerScale * crowdScale;
+      const digitSize = Math.max(46, Math.min(230, baseDigitSize));
       const color = st.label === '6' ? palette.primary : palette.secondary;
       const oppColor = st.label === '6' ? palette.secondary : palette.primary;
 

@@ -7,7 +7,7 @@ import {
   type Translations,
 } from './i18n.ts';
 import { ParticleSystem } from './render/particles.ts';
-import { SceneRenderer } from './render/renderer.ts';
+import { SceneRenderer, computeVideoRect } from './render/renderer.ts';
 import { COLOR_THEMES, FILTER_PRESETS, FONT_PRESETS, getFontById, resolvePalette } from './themes.ts';
 import type { AppSettings, NewYearPhase, TrackingFrame } from './types.ts';
 import { SoundEngine } from './utils/audio.ts';
@@ -1538,8 +1538,15 @@ class SixSevenApp {
       }
     }
 
-    // 4. 更新拖尾与粒子物理
-    this.particles.updateTrails(frame.hands, width, height, nowMs, this.settings.showTrails);
+    // 4. 更新拖尾（严格对齐视频真实矩形）与粒子物理
+    const hasActiveVideo =
+      (this.mode === 'camera' || this.mode === 'video') &&
+      this.video.readyState >= 2 &&
+      this.video.videoWidth > 0;
+    const trailRect = hasActiveVideo
+      ? computeVideoRect(width, height, this.video.videoWidth, this.video.videoHeight)
+      : { dx: 0, dy: 0, dw: width, dh: height };
+    this.particles.updateTrails(frame.hands, trailRect, nowMs, this.settings.showTrails);
     this.particles.step(dt, width, height, nowMs / 1000);
 
     // 衰减视觉冲击参数

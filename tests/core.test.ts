@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DICTIONARIES, getTranslations } from '../src/i18n.ts';
+import { computeVideoRect } from '../src/render/renderer.ts';
 import { computeClockSnapshot, formatDurationCompact } from '../src/utils/time.ts';
 import { WaveDetector, computeRhythmGrade } from '../src/utils/waveDetector.ts';
 import { sideToLabel } from '../src/vision/tracker.ts';
@@ -385,4 +386,16 @@ test('WaveDetector stays immune to NaN hand velocity', () => {
   const wd = new WaveDetector();
   const res = wd.update([makeHand('L', 'Left', '6', 0.4, Number.NaN, 100)], 100, true);
   assert.ok(Number.isFinite(res.smoothedHz) && Number.isFinite(res.intensity));
+});
+
+test('computeVideoRect prioritizes video width for wide trio clips in portrait/square viewports', () => {
+  // 横屏 1280×720 三人视频放入 980×986 方屏：宽度 100% 铺满，绝不裁切左右 P1 / P3
+  const r = computeVideoRect(980, 986, 1280, 720);
+  assert.equal(Math.round(r.dw), 980);
+  assert.equal(Math.round(r.dx), 0);
+  assert.ok(r.dh < 986 && r.dy > 0);
+
+  // 竖屏 720×1280 视频放入极宽 1600×600 画布：回退等比 contain，确保头部与双手不被裁掉
+  const rv = computeVideoRect(1600, 600, 720, 1280);
+  assert.ok(rv.dh <= 600.1 && rv.dw < 1600);
 });

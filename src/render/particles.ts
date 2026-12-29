@@ -276,7 +276,12 @@ export class ParticleSystem {
     });
   }
 
-  updateTrails(hands: HandState[], width: number, height: number, nowMs: number, enabled: boolean): void {
+  updateTrails(
+    hands: HandState[],
+    rect: { dx: number; dy: number; dw: number; dh: number },
+    nowMs: number,
+    enabled: boolean,
+  ): void {
     if (!enabled) {
       this.trails.clear();
       return;
@@ -291,11 +296,11 @@ export class ParticleSystem {
         list = [];
         this.trails.set(h.id, list);
       }
-      const nx = h.anchor.x * width;
-      const ny = h.anchor.y * height;
+      const nx = rect.dx + h.anchor.x * rect.dw;
+      const ny = rect.dy + h.anchor.y * rect.dh;
       const prevNode = list[list.length - 1];
-      // 防瞬移飞线：单帧跳变超过屏宽 28% 时重置该手拖尾，避免极速交叉时拉出横穿脸部的长线
-      if (prevNode && Math.hypot(nx - prevNode.x, ny - prevNode.y) > width * 0.28) {
+      // 防瞬移飞线：单帧跳变超过视频宽 28% 时重置该手拖尾，避免极速交叉时拉出横穿脸部的长线
+      if (prevNode && Math.hypot(nx - prevNode.x, ny - prevNode.y) > rect.dw * 0.28) {
         list.length = 0;
       }
       list.push({ x: nx, y: ny, t: nowMs, label: h.label });
