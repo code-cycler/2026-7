@@ -48,6 +48,22 @@ export function sideToLabel(side: 'Left' | 'Right', mappingMode: MappingMode): H
   return side === 'Left' ? '7' : '6';
 }
 
+export interface VisionStatusLabels {
+  loadingWasm: string;
+  loadingPose: string;
+  loadingHand: string;
+  ready: string;
+  failedPrefix: string;
+}
+
+const DEFAULT_VISION_LABELS: VisionStatusLabels = {
+  loadingWasm: '正在加载视觉推理引擎 (WASM)...',
+  loadingPose: '正在加载肢体骨架模型 (支持多人)...',
+  loadingHand: '正在加载左右手精密模型...',
+  ready: '视觉引擎就绪 · 举起双手试试 6 / 7',
+  failedPrefix: '模型加载失败：',
+};
+
 export class VisionTracker {
   private poseLandmarker: PoseLandmarker | null = null;
   private handLandmarker: HandLandmarker | null = null;
@@ -75,7 +91,11 @@ export class VisionTracker {
     return this.loading;
   }
 
-  async init(maxPeople = 2, onProgress?: (msg: string) => void): Promise<void> {
+  async init(
+    maxPeople = 2,
+    onProgress?: (msg: string) => void,
+    labels: VisionStatusLabels = DEFAULT_VISION_LABELS,
+  ): Promise<void> {
     if (this.loading) return;
     if (this.ready && this.maxPeople === maxPeople) return;
 
@@ -88,22 +108,22 @@ export class VisionTracker {
 
     try {
       this.dispose();
-      report('正在加载视觉推理引擎 (WASM)...');
+      report(labels.loadingWasm);
       const vision = await FilesetResolver.forVisionTasks(WASM_CDN);
 
       // 优先尝试 GPU 加速，不支持或创建失败时自动回退到 CPU
-      report('正在加载肢体骨架模型 (支持多人)...');
+      report(labels.loadingPose);
       this.poseLandmarker = await this.createPoseLandmarker(vision, this.maxPeople);
 
-      report('正在加载左右手精密模型...');
+      report(labels.loadingHand);
       this.handLandmarker = await this.createHandLandmarker(vision, this.maxPeople * 2);
 
       this.ready = true;
-      report('视觉引擎就绪 · 举起双手试试 6 / 7');
+      report(labels.ready);
     } catch (err) {
       this.ready = false;
       const msg = err instanceof Error ? err.message : String(err);
-      report(`模型加载失败：${msg.slice(0, 80)}`);
+      report(`${labels.failedPrefix}${msg.slice(0, 80)}`);
       throw err;
     } finally {
       this.loading = false;

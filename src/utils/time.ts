@@ -34,13 +34,13 @@ export function formatDateText(date: Date): string {
   return `${date.getFullYear()}.${pad2(date.getMonth() + 1)}.${pad2(date.getDate())}`;
 }
 
-export function formatDurationCompact(ms: number): string {
+export function formatDurationCompact(ms: number, dayUnit = '天'): string {
   const safe = Math.max(0, Math.floor(ms / 1000));
   const days = Math.floor(safe / 86400);
   const hours = Math.floor((safe % 86400) / 3600);
   const minutes = Math.floor((safe % 3600) / 60);
   const seconds = safe % 60;
-  if (days > 0) return `${days}天 ${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}`;
+  if (days > 0) return `${days}${dayUnit} ${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}`;
   return `${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}`;
 }
 

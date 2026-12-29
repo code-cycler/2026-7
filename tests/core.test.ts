@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { computeClockSnapshot } from '../src/utils/time.ts';
+import { DICTIONARIES, getTranslations } from '../src/i18n.ts';
+import { computeClockSnapshot, formatDurationCompact } from '../src/utils/time.ts';
 import { WaveDetector, computeRhythmGrade } from '../src/utils/waveDetector.ts';
 import { sideToLabel } from '../src/vision/tracker.ts';
 import type { HandState } from '../src/types.ts';
@@ -136,6 +137,20 @@ test('WaveDetector distinguishes fast alternating waves from slow waves and emit
   assert.ok(fastLeft + fastRight > (slowLeft + slowRight) * 2, 'Fast waving should emit far more 67 snowflakes');
   assert.ok(lastFastMetrics.score > 0);
   assert.ok(lastFastMetrics.maxCombo >= 4);
+});
+
+test('i18n dictionaries stay in sync between zh and en', () => {
+  const zh = DICTIONARIES.zh;
+  const en = DICTIONARIES.en;
+  assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
+  assert.deepEqual(Object.keys(zh.themes).sort(), Object.keys(en.themes).sort());
+  assert.deepEqual(Object.keys(zh.fonts).sort(), Object.keys(en.fonts).sort());
+  assert.deepEqual(Object.keys(zh.filters).sort(), Object.keys(en.filters).sort());
+
+  // 确认语言切换后的倒计时单位
+  const twoDaysMs = 2 * 86400_000 + 3 * 3600_000 + 4 * 60_000 + 5_000;
+  assert.equal(formatDurationCompact(twoDaysMs, getTranslations('zh').dayUnit), '2天 03:04:05');
+  assert.equal(formatDurationCompact(twoDaysMs, getTranslations('en').dayUnit), '2D 03:04:05');
 });
 
 test('computeRhythmGrade returns expected tiers', () => {

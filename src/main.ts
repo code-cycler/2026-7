@@ -1,4 +1,11 @@
 import './style.css';
+import {
+  detectInitialLocale,
+  getTranslations,
+  saveLocale,
+  type Locale,
+  type Translations,
+} from './i18n.ts';
 import { ParticleSystem } from './render/particles.ts';
 import { SceneRenderer } from './render/renderer.ts';
 import { COLOR_THEMES, FILTER_PRESETS, FONT_PRESETS, getFontById, resolvePalette } from './themes.ts';
@@ -54,28 +61,28 @@ function saveSettings(s: AppSettings): void {
   }
 }
 
-function createAppMarkup(): string {
+function createAppMarkup(t: Translations): string {
   const themeCards = COLOR_THEMES.map(
-    (t) => `
-      <button class="theme-card" data-theme="${t.id}" type="button">
+    (th) => `
+      <button class="theme-card" data-theme="${th.id}" type="button">
         <div class="swatch-row">
-          <span class="swatch" style="background:${t.swatches[0]}"></span>
-          <span class="swatch" style="background:${t.swatches[1]}"></span>
-          <span class="swatch" style="background:${t.swatches[2]}"></span>
+          <span class="swatch" style="background:${th.swatches[0]}"></span>
+          <span class="swatch" style="background:${th.swatches[1]}"></span>
+          <span class="swatch" style="background:${th.swatches[2]}"></span>
         </div>
-        <div class="theme-name">${t.name}</div>
+        <div class="theme-name" data-theme-name="${th.id}">${t.themes[th.id] ?? th.name}</div>
       </button>
     `,
   ).join('');
 
   const fontChips = FONT_PRESETS.map(
     (f) =>
-      `<button class="chip-btn" data-font="${f.id}" type="button" style="font-family:${f.family.replace(/"/g, "'")}">${f.name}</button>`,
+      `<button class="chip-btn" data-font="${f.id}" type="button" style="font-family:${f.family.replace(/"/g, "'")}">${t.fonts[f.id] ?? f.name}</button>`,
   ).join('');
 
   const filterChips = FILTER_PRESETS.map(
     (f) =>
-      `<button class="chip-btn" data-filter="${f.id}" type="button" title="${f.desc}">${f.name}</button>`,
+      `<button class="chip-btn" data-filter="${f.id}" type="button" title="${t.filters[f.id]?.desc ?? f.desc}">${t.filters[f.id]?.name ?? f.name}</button>`,
   ).join('');
 
   return `
@@ -85,7 +92,7 @@ function createAppMarkup(): string {
 
       <div class="status-chip" id="status-chip">
         <span class="status-dot" id="status-dot"></span>
-        <span id="status-text">准备就绪</span>
+        <span id="status-text">${t.statusReady}</span>
       </div>
       <div class="fps-badge" id="fps-badge">-- FPS</div>
 
@@ -93,130 +100,129 @@ function createAppMarkup(): string {
 
       <!-- 启动欢迎层 -->
       <section class="start-overlay" id="start-overlay">
-        <div class="hero-kicker">2026 → 2027 INTERACTIVE AR</div>
+        <div class="hero-kicker" id="hero-kicker">${t.heroKicker}</div>
         <div class="hero-logo">
           <span class="hero-202">202</span>
           <span class="hero-6">6</span>
           <span class="hero-7">7</span>
         </div>
-        <p class="hero-subtitle">
-          前置摄像头实时分开识别左右手，举手贴上大大的 <strong>6 / 7</strong>；<br />
-          跨年时刻上下交替挥舞双手，速度越快，满屏 <strong>67 雪花</strong> 炸得越猛！
-        </p>
+        <p class="hero-subtitle" id="hero-subtitle">${t.heroSubtitleHtml}</p>
         <div class="start-actions">
-          <button class="btn btn-primary" id="btn-start-camera" type="button">开启前置摄像头</button>
-          <button class="btn btn-ghost" id="btn-start-demo" type="button">先玩演示模式</button>
+          <button class="btn btn-primary" id="btn-start-camera" type="button">${t.btnStartCamera}</button>
+          <button class="btn btn-ghost" id="btn-start-demo" type="button">${t.btnStartDemo}</button>
         </div>
-        <div class="privacy-note">
-          🔒 全部图像识别与粒子渲染均在你的设备本地完成，不上传任何画面。
-        </div>
+        <div class="privacy-note" id="privacy-note">${t.privacyNote}</div>
         <div class="start-error" id="start-error"></div>
       </section>
 
+      <!-- 启动页右上角语言切换 -->
+      <button class="lang-pill" id="btn-lang-overlay" type="button" aria-label="${t.langSwitchAria}">${t.langSwitchShort}</button>
+
       <!-- 演示模式快捷挥舞按钮 -->
       <div class="demo-pad" id="demo-pad">
-        <button class="demo-wave-btn" id="btn-demo-toggle-auto" type="button">自动挥舞：开</button>
-        <button class="demo-wave-btn" id="btn-demo-alt" type="button">交替挥舞 (Space)</button>
-        <button class="demo-wave-btn" id="btn-demo-cam" type="button">切摄像头</button>
+        <button class="demo-wave-btn" id="btn-demo-toggle-auto" type="button">${t.demoAutoOn}</button>
+        <button class="demo-wave-btn" id="btn-demo-alt" type="button">${t.demoAltBtn}</button>
+        <button class="demo-wave-btn" id="btn-demo-cam" type="button">${t.demoCamBtn}</button>
       </div>
 
       <!-- 底部快捷 Dock -->
-      <nav class="dock" id="dock" aria-label="主控制栏">
-        <button class="dock-btn highlight" id="btn-sim-ny" type="button">模拟跨年</button>
-        <button class="dock-btn" id="btn-open-drawer" type="button">配色与艺术字</button>
-        <button class="dock-btn" id="btn-snap" type="button">抓拍</button>
-        <button class="dock-btn" id="btn-record" type="button">录屏</button>
-        <button class="dock-btn" id="btn-sound" type="button">音效:关</button>
-        <button class="dock-btn" id="btn-hide-ui" type="button">隐藏UI</button>
+      <nav class="dock" id="dock" aria-label="Controls">
+        <button class="dock-btn highlight" id="btn-sim-ny" type="button">${t.dockSimCountdown}</button>
+        <button class="dock-btn" id="btn-open-drawer" type="button">${t.dockStyle}</button>
+        <button class="dock-btn" id="btn-snap" type="button">${t.dockSnap}</button>
+        <button class="dock-btn" id="btn-record" type="button">${t.dockRecord}</button>
+        <button class="dock-btn" id="btn-sound" type="button">${t.dockSoundOff}</button>
+        <button class="dock-btn" id="btn-lang-dock" type="button" aria-label="${t.langSwitchAria}">${t.langSwitchShort}</button>
+        <button class="dock-btn" id="btn-hide-ui" type="button">${t.dockHideUi}</button>
       </nav>
 
       <!-- 纯净模式恢复按钮 -->
-      <button class="restore-ui-btn" id="btn-restore-ui" type="button">显示 UI</button>
+      <button class="restore-ui-btn" id="btn-restore-ui" type="button">${t.restoreUi}</button>
 
       <!-- 潮流样式抽屉 -->
-      <aside class="drawer" id="drawer" aria-label="样式与设置面板">
+      <aside class="drawer" id="drawer" aria-label="Settings">
         <div class="drawer-header">
-          <div class="drawer-title">潮酷工坊 · 67 SETTINGS</div>
-          <button class="icon-close" id="btn-close-drawer" type="button" aria-label="关闭">×</button>
+          <div class="drawer-title" id="drawer-title">${t.drawerTitle}</div>
+          <div class="drawer-header-actions">
+            <button class="icon-lang" id="btn-lang-drawer" type="button" aria-label="${t.langSwitchAria}">${t.langSwitchShort}</button>
+            <button class="icon-close" id="btn-close-drawer" type="button" aria-label="Close">×</button>
+          </div>
         </div>
         <div class="drawer-body">
           <div>
-            <div class="section-label">跨年模式</div>
+            <div class="section-label" id="lbl-sec-ny">${t.secNewYearMode}</div>
             <div class="chip-grid">
-              <button class="chip-btn" data-sim="auto" type="button">实时时间</button>
-              <button class="chip-btn" data-sim="countdown" type="button">10秒倒计时</button>
-              <button class="chip-btn" data-sim="celebration" type="button">直达 2027 狂欢</button>
+              <button class="chip-btn" data-sim="auto" type="button">${t.simAuto}</button>
+              <button class="chip-btn" data-sim="countdown" type="button">${t.simCountdown}</button>
+              <button class="chip-btn" data-sim="celebration" type="button">${t.simCelebration}</button>
             </div>
           </div>
 
           <div>
-            <div class="section-label">潮流配色（可自定义）</div>
+            <div class="section-label" id="lbl-sec-colors">${t.secColors}</div>
             <div class="theme-grid">${themeCards}</div>
             <div class="color-custom-row">
-              <label><input type="checkbox" id="chk-custom-colors" /> 自定义</label>
+              <label><input type="checkbox" id="chk-custom-colors" /> <span id="lbl-custom-color">${t.customColor}</span></label>
               <label>6 <input type="color" id="input-primary-color" value="#c8ff00" /></label>
               <label>7 <input type="color" id="input-secondary-color" value="#ff2e97" /></label>
             </div>
           </div>
 
           <div>
-            <div class="section-label">艺术字体</div>
+            <div class="section-label" id="lbl-sec-fonts">${t.secFonts}</div>
             <div class="chip-grid">${fontChips}</div>
           </div>
 
           <div>
-            <div class="section-label">暗场与胶片滤镜</div>
+            <div class="section-label" id="lbl-sec-filters">${t.secFilters}</div>
             <div class="chip-grid">${filterChips}</div>
           </div>
 
           <div>
-            <div class="section-label">识别与贴纸</div>
+            <div class="section-label" id="lbl-sec-tracking">${t.secTracking}</div>
             <div class="control-row">
-              <span>贴纸大小</span>
+              <span id="lbl-sticker-size">${t.stickerSize}</span>
               <input type="range" id="range-scale" min="0.7" max="1.6" step="0.05" value="1.05" />
             </div>
             <div class="control-row">
-              <span>左右映射</span>
-              <button class="chip-btn" id="btn-mapping" type="button">左 6 / 右 7</button>
+              <span id="lbl-hand-mapping">${t.handMapping}</span>
+              <button class="chip-btn" id="btn-mapping" type="button">${t.mapLeft6Right7}</button>
             </div>
             <div class="control-row">
-              <span>202 位置</span>
-              <button class="chip-btn" id="btn-year-pos" type="button">左侧</button>
+              <span id="lbl-year-pos">${t.yearPos}</span>
+              <button class="chip-btn" id="btn-year-pos" type="button">${t.posLeft}</button>
             </div>
             <div class="control-row">
-              <span>多人同框人数</span>
+              <span id="lbl-max-people">${t.maxPeople}</span>
               <div class="chip-grid">
-                <button class="chip-btn" data-people="1" type="button">1人</button>
-                <button class="chip-btn" data-people="2" type="button">2人</button>
-                <button class="chip-btn" data-people="3" type="button">3人</button>
+                <button class="chip-btn" data-people="1" type="button">1${t.peopleUnit}</button>
+                <button class="chip-btn" data-people="2" type="button">2${t.peopleUnit}</button>
+                <button class="chip-btn" data-people="3" type="button">3${t.peopleUnit}</button>
               </div>
             </div>
             <div class="control-row">
-              <span>画面镜像翻转</span>
+              <span id="lbl-opt-mirror">${t.optMirror}</span>
               <button class="toggle" id="tog-mirror" type="button"></button>
             </div>
             <div class="control-row">
-              <span>荧光骨架与手部线框</span>
+              <span id="lbl-opt-skeleton">${t.optSkeleton}</span>
               <button class="toggle" id="tog-skeleton" type="button"></button>
             </div>
             <div class="control-row">
-              <span>手部霓虹拖尾</span>
+              <span id="lbl-opt-trails">${t.optTrails}</span>
               <button class="toggle" id="tog-trails" type="button"></button>
             </div>
             <div class="control-row">
-              <span>节奏得分与能量槽</span>
+              <span id="lbl-opt-rhythm">${t.optRhythm}</span>
               <button class="toggle" id="tog-rhythm" type="button"></button>
             </div>
             <div class="control-row">
-              <span>重置本局得分</span>
-              <button class="chip-btn" id="btn-reset-score" type="button">清零</button>
+              <span id="lbl-opt-reset">${t.optResetScore}</span>
+              <button class="chip-btn" id="btn-reset-score" type="button">${t.btnClear}</button>
             </div>
           </div>
 
-          <div class="kbd-hint">
-            快捷键：<kbd>H</kbd> 隐藏/显示 UI · <kbd>C</kbd> 模拟跨年倒数 · <kbd>N</kbd> 直达狂欢 · <kbd>S</kbd> 抓拍 · <kbd>M</kbd> 音效<br />
-            双击画面任意处也可快速切换纯净模式。
-          </div>
+          <div class="kbd-hint" id="kbd-hint">${t.kbdHintHtml}</div>
         </div>
       </aside>
     </div>
@@ -224,6 +230,8 @@ function createAppMarkup(): string {
 }
 
 class SixSevenApp {
+  private locale: Locale = detectInitialLocale();
+  private t: Translations = getTranslations(this.locale);
   private settings: AppSettings = loadSettings();
   private vision = new VisionTracker();
   private demo = new DemoTracker();
@@ -271,7 +279,7 @@ class SixSevenApp {
   mount(): void {
     const root = document.getElementById('app');
     if (!root) return;
-    root.innerHTML = createAppMarkup();
+    root.innerHTML = createAppMarkup(this.t);
 
     this.stage = document.getElementById('stage')!;
     this.canvas = document.getElementById('scene-canvas') as HTMLCanvasElement;
@@ -288,6 +296,7 @@ class SixSevenApp {
 
     this.bindEvents();
     this.handleResize();
+    this.applyLocale();
     this.syncUiFromSettings();
     this.registerServiceWorker();
 
@@ -301,8 +310,132 @@ class SixSevenApp {
     }
   }
 
+  private toggleLocale(): void {
+    this.locale = this.locale === 'zh' ? 'en' : 'zh';
+    this.t = getTranslations(this.locale);
+    saveLocale(this.locale);
+    this.applyLocale();
+    this.syncUiFromSettings();
+  }
+
+  private applyLocale(): void {
+    const t = this.t;
+    document.documentElement.lang = this.locale === 'zh' ? 'zh-CN' : 'en';
+    document.title = t.pageTitle;
+
+    const setText = (id: string, value: string) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = value;
+    };
+    const setHtml = (id: string, value: string) => {
+      const el = document.getElementById(id);
+      if (el) el.innerHTML = value;
+    };
+
+    setText('hero-kicker', t.heroKicker);
+    setHtml('hero-subtitle', t.heroSubtitleHtml);
+    setText('btn-start-camera', t.btnStartCamera);
+    setText('btn-start-demo', t.btnStartDemo);
+    setText('privacy-note', t.privacyNote);
+
+    for (const id of ['btn-lang-overlay', 'btn-lang-dock', 'btn-lang-drawer']) {
+      const btn = document.getElementById(id);
+      if (btn) {
+        btn.textContent = t.langSwitchShort;
+        btn.setAttribute('aria-label', t.langSwitchAria);
+      }
+    }
+
+    setText('btn-demo-alt', t.demoAltBtn);
+    setText('btn-demo-cam', t.demoCamBtn);
+    this.updateDemoToggleLabel();
+
+    setText('btn-open-drawer', t.dockStyle);
+    setText('btn-snap', t.dockSnap);
+    setText('btn-record', this.recorder.isRecording() ? t.dockStopRecord : t.dockRecord);
+    setText('btn-hide-ui', t.dockHideUi);
+    setText('btn-restore-ui', t.restoreUi);
+
+    setText('drawer-title', t.drawerTitle);
+    setText('lbl-sec-ny', t.secNewYearMode);
+    setText('lbl-sec-colors', t.secColors);
+    setText('lbl-custom-color', t.customColor);
+    setText('lbl-sec-fonts', t.secFonts);
+    setText('lbl-sec-filters', t.secFilters);
+    setText('lbl-sec-tracking', t.secTracking);
+    setText('lbl-sticker-size', t.stickerSize);
+    setText('lbl-hand-mapping', t.handMapping);
+    setText('lbl-year-pos', t.yearPos);
+    setText('lbl-max-people', t.maxPeople);
+    setText('lbl-opt-mirror', t.optMirror);
+    setText('lbl-opt-skeleton', t.optSkeleton);
+    setText('lbl-opt-trails', t.optTrails);
+    setText('lbl-opt-rhythm', t.optRhythm);
+    setText('lbl-opt-reset', t.optResetScore);
+    setText('btn-reset-score', t.btnClear);
+    setHtml('kbd-hint', t.kbdHintHtml);
+
+    const simLabels: Record<string, string> = {
+      auto: t.simAuto,
+      countdown: t.simCountdown,
+      celebration: t.simCelebration,
+    };
+    this.drawer.querySelectorAll<HTMLButtonElement>('[data-sim]').forEach((b) => {
+      const k = b.dataset.sim;
+      if (k && simLabels[k]) b.textContent = simLabels[k];
+    });
+
+    this.drawer.querySelectorAll<HTMLElement>('[data-theme-name]').forEach((el) => {
+      const id = el.dataset.themeName;
+      if (id && t.themes[id]) el.textContent = t.themes[id];
+    });
+
+    this.drawer.querySelectorAll<HTMLButtonElement>('[data-font]').forEach((b) => {
+      const id = b.dataset.font;
+      if (id && t.fonts[id]) b.textContent = t.fonts[id];
+    });
+
+    this.drawer.querySelectorAll<HTMLButtonElement>('[data-filter]').forEach((b) => {
+      const id = b.dataset.filter;
+      const meta = id ? t.filters[id] : undefined;
+      if (meta) {
+        b.textContent = meta.name;
+        b.title = meta.desc;
+      }
+    });
+
+    this.drawer.querySelectorAll<HTMLButtonElement>('[data-people]').forEach((b) => {
+      const count = b.dataset.people ?? '1';
+      b.textContent = `${count}${t.peopleUnit}`;
+    });
+
+    if (this.mode === 'idle') {
+      this.statusText.textContent = t.statusReady;
+    }
+  }
+
+  private localizeStatus(frame: TrackingFrame): string {
+    const t = this.t;
+    if (frame.source === 'demo') {
+      if (this.mode === 'idle') return t.idleStatus;
+      return this.demo.isAutoWave() ? t.demoStatusAuto : t.demoStatusManual;
+    }
+    if (!this.vision.isReady()) return frame.status;
+    if (frame.persons.length > 0) {
+      return t.visionTrackingPeople(frame.persons.length, frame.hands.length);
+    }
+    if (frame.hands.length > 0) {
+      return t.visionTrackingHands(frame.hands.length);
+    }
+    return t.visionPromptRaise;
+  }
+
   private bindEvents(): void {
     window.addEventListener('resize', () => this.handleResize());
+
+    for (const id of ['btn-lang-overlay', 'btn-lang-dock', 'btn-lang-drawer']) {
+      document.getElementById(id)?.addEventListener('click', () => this.toggleLocale());
+    }
 
     document.getElementById('btn-start-camera')?.addEventListener('click', () => {
       this.sound.unlock();
@@ -334,13 +467,13 @@ class SixSevenApp {
       this.sound.unlock();
       if (this.sim.mode === 'auto') {
         this.setSimulationMode('countdown');
-        this.showToast('模拟跨年倒计时 10 → 0 开始！');
+        this.showToast(this.t.toastCountdownStarted);
       } else if (this.sim.mode === 'countdown') {
         this.setSimulationMode('celebration');
-        this.showToast('已直达 2027 跨年狂欢！交替挥舞吧');
+        this.showToast(this.t.toastJumpCelebration);
       } else {
         this.setSimulationMode('auto');
-        this.showToast('已恢复真实时间');
+        this.showToast(this.t.toastRestoreLive);
       }
     });
 
@@ -355,29 +488,29 @@ class SixSevenApp {
     document.getElementById('btn-snap')?.addEventListener('click', () => {
       const ok = captureCanvasPhoto(this.canvas, '67-2027');
       this.flashAlpha = Math.max(this.flashAlpha, 0.72);
-      this.showToast(ok ? '已抓拍高清 PNG！' : '抓拍失败，请检查浏览器权限');
+      this.showToast(ok ? this.t.toastSnapOk : this.t.toastSnapFail);
     });
 
     document.getElementById('btn-record')?.addEventListener('click', (ev) => {
       const btn = ev.currentTarget as HTMLButtonElement;
       if (!CanvasRecorder.isSupported()) {
-        this.showToast('当前浏览器不支持 Canvas 录屏，请使用抓拍');
+        this.showToast(this.t.toastRecUnsupported);
         return;
       }
       if (this.recorder.isRecording()) {
         this.recorder.stop();
         btn.classList.remove('recording');
-        btn.textContent = '录屏';
-        this.showToast('视频已保存下载！');
+        btn.textContent = this.t.dockRecord;
+        this.showToast(this.t.toastRecSaved);
       } else {
         const started = this.recorder.start(this.canvas, () => {
           btn.classList.remove('recording');
-          btn.textContent = '录屏';
+          btn.textContent = this.t.dockRecord;
         });
         if (started) {
           btn.classList.add('recording');
-          btn.textContent = '停止录制';
-          this.showToast('开始录制短视频...');
+          btn.textContent = this.t.dockStopRecord;
+          this.showToast(this.t.toastRecStarted);
         }
       }
     });
@@ -460,10 +593,20 @@ class SixSevenApp {
         saveSettings(this.settings);
         this.syncUiFromSettings();
         if (this.mode === 'camera') {
-          this.showToast(`正在切换识别人数上限为 ${count} 人...`);
-          void this.vision.init(count, (msg) => {
-            this.statusText.textContent = msg;
-          });
+          this.showToast(this.t.toastSwitchPeople(count));
+          void this.vision.init(
+            count,
+            (msg) => {
+              this.statusText.textContent = msg;
+            },
+            {
+              loadingWasm: this.t.visionLoadingWasm,
+              loadingPose: this.t.visionLoadingPose,
+              loadingHand: this.t.visionLoadingHand,
+              ready: this.t.visionReady,
+              failedPrefix: this.t.visionFailedPrefix,
+            },
+          );
         }
       });
     });
@@ -499,7 +642,7 @@ class SixSevenApp {
       saveSettings(this.settings);
       this.syncUiFromSettings();
       this.showToast(
-        this.settings.mappingMode === 'left6-right7' ? '已切换：左手 6 / 右手 7' : '已切换：左手 7 / 右手 6',
+        this.settings.mappingMode === 'left6-right7' ? this.t.toastMapLeft6 : this.t.toastMapLeft7,
       );
     });
 
@@ -535,7 +678,7 @@ class SixSevenApp {
 
     document.getElementById('btn-reset-score')?.addEventListener('click', () => {
       this.waveDetector.resetScore();
-      this.showToast('本局得分已清零');
+      this.showToast(this.t.toastScoreCleared);
     });
 
     // 键盘快捷键
@@ -544,16 +687,18 @@ class SixSevenApp {
       const key = ev.key.toLowerCase();
       if (key === 'h') {
         this.toggleHideUi(!this.settings.hideUi);
+      } else if (key === 'l') {
+        this.toggleLocale();
       } else if (key === 'c') {
         this.setSimulationMode('countdown');
-        this.showToast('模拟跨年倒计时 10 → 0 开始！');
+        this.showToast(this.t.toastCountdownStarted);
       } else if (key === 'n') {
         this.setSimulationMode('celebration');
-        this.showToast('直达 2027 跨年狂欢！');
+        this.showToast(this.t.toastJumpCelebration);
       } else if (key === 's') {
         captureCanvasPhoto(this.canvas, '67-2027');
         this.flashAlpha = 0.72;
-        this.showToast('已抓拍 PNG！');
+        this.showToast(this.t.toastSnapOk);
       } else if (key === 'm') {
         this.settings.soundEnabled = !this.settings.soundEnabled;
         this.sound.setEnabled(this.settings.soundEnabled);
@@ -579,15 +724,14 @@ class SixSevenApp {
   private async startCameraMode(): Promise<void> {
     this.startError.classList.remove('visible');
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      this.startError.textContent =
-        '当前浏览器环境不支持摄像头接口（手机请通过 HTTPS 链接打开），你可以先体验演示模式。';
+      this.startError.textContent = this.t.noCameraSupport;
       this.startError.classList.add('visible');
       return;
     }
 
     try {
       this.stopCameraStream();
-      this.statusText.textContent = '正在请求前置摄像头...';
+      this.statusText.textContent = this.t.requestingCamera;
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: false,
         video: {
@@ -605,15 +749,25 @@ class SixSevenApp {
       this.demoPad.classList.remove('visible');
       this.statusDot.className = 'status-dot live';
 
-      await this.vision.init(this.settings.maxPeople, (msg) => {
-        this.statusText.textContent = msg;
-      });
-      this.showToast('识别引擎就绪 · 举起双手贴上 6 / 7！');
+      await this.vision.init(
+        this.settings.maxPeople,
+        (msg) => {
+          this.statusText.textContent = msg;
+        },
+        {
+          loadingWasm: this.t.visionLoadingWasm,
+          loadingPose: this.t.visionLoadingPose,
+          loadingHand: this.t.visionLoadingHand,
+          ready: this.t.visionReady,
+          failedPrefix: this.t.visionFailedPrefix,
+        },
+      );
+      this.showToast(this.t.cameraReadyToast);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.startError.textContent = `无法开启摄像头：${msg}。已支持点击「先玩演示模式」体验全部功能。`;
+      this.startError.textContent = `${this.t.cameraFailedPrefix}${msg}${this.t.cameraFailedSuffix}`;
       this.startError.classList.add('visible');
-      this.statusText.textContent = '摄像头未启动';
+      this.statusText.textContent = this.t.cameraNotStarted;
     }
   }
 
@@ -625,7 +779,7 @@ class SixSevenApp {
     this.demoPad.classList.add('visible');
     this.statusDot.className = 'status-dot demo';
     this.updateDemoToggleLabel();
-    this.showToast('已进入演示模式 · 拖动画面或按 Space 挥舞');
+    this.showToast(this.t.demoEnteredToast);
   }
 
   private stopCameraStream(): void {
@@ -668,13 +822,13 @@ class SixSevenApp {
     this.stage.classList.toggle('ui-hidden', hide);
     if (hide) {
       this.drawer.classList.remove('open');
-      this.showToast('已进入纯净模式 · 双击屏幕或按 H 恢复');
+      this.showToast(this.t.toastHiddenUi);
     }
   }
 
   private updateDemoToggleLabel(): void {
     const btn = document.getElementById('btn-demo-toggle-auto');
-    if (btn) btn.textContent = `自动挥舞：${this.demo.isAutoWave() ? '开' : '关'}`;
+    if (btn) btn.textContent = this.demo.isAutoWave() ? this.t.demoAutoOn : this.t.demoAutoOff;
   }
 
   private showToast(msg: string): void {
@@ -723,10 +877,15 @@ class SixSevenApp {
     if (rangeScale) rangeScale.value = String(this.settings.stickerScale);
 
     const mapBtn = document.getElementById('btn-mapping');
-    if (mapBtn) mapBtn.textContent = this.settings.mappingMode === 'left6-right7' ? '左 6 / 右 7' : '左 7 / 右 6';
+    if (mapBtn) {
+      mapBtn.textContent =
+        this.settings.mappingMode === 'left6-right7' ? this.t.mapLeft6Right7 : this.t.mapLeft7Right6;
+    }
 
     const yearPosBtn = document.getElementById('btn-year-pos');
-    if (yearPosBtn) yearPosBtn.textContent = this.settings.yearPlacement === 'left' ? '左侧' : '右侧';
+    if (yearPosBtn) {
+      yearPosBtn.textContent = this.settings.yearPlacement === 'left' ? this.t.posLeft : this.t.posRight;
+    }
 
     document.getElementById('tog-mirror')?.classList.toggle('on', this.settings.mirror);
     document.getElementById('tog-skeleton')?.classList.toggle('on', this.settings.showSkeleton);
@@ -735,14 +894,18 @@ class SixSevenApp {
 
     const soundBtn = document.getElementById('btn-sound');
     if (soundBtn) {
-      soundBtn.textContent = this.settings.soundEnabled ? '音效:开' : '音效:关';
+      soundBtn.textContent = this.settings.soundEnabled ? this.t.dockSoundOn : this.t.dockSoundOff;
       soundBtn.classList.toggle('active', this.settings.soundEnabled);
     }
 
     const simBtn = document.getElementById('btn-sim-ny');
     if (simBtn) {
       simBtn.textContent =
-        this.sim.mode === 'countdown' ? '直达 2027' : this.sim.mode === 'celebration' ? '恢复实时' : '模拟跨年';
+        this.sim.mode === 'countdown'
+          ? this.t.dockSimJump
+          : this.sim.mode === 'celebration'
+            ? this.t.dockSimReset
+            : this.t.dockSimCountdown;
     }
   }
 
@@ -813,7 +976,7 @@ class SixSevenApp {
         hands: [],
         timestamp: nowMs,
         fps: 60,
-        status: '点击开启摄像头或演示模式',
+        status: this.t.idleStatus,
       };
     }
 
@@ -857,7 +1020,7 @@ class SixSevenApp {
     }
     if (wave.hypeBurst) {
       this.triggerSupernovaCelebration();
-      this.showToast('能量满格！2027 超新星爆发！');
+      this.showToast(this.t.toastSupernova);
     }
 
     // 跨年 128 BPM 节奏脉冲
@@ -900,11 +1063,12 @@ class SixSevenApp {
       shakeAmount: this.shakeAmount,
       beatPulse: this.beatPulse,
       bannerAlpha: this.bannerAlpha,
+      t: this.t,
     });
 
     // 更新状态栏
     if (this.mode !== 'idle') {
-      this.statusText.textContent = frame.status;
+      this.statusText.textContent = this.localizeStatus(frame);
       this.fpsBadge.textContent = `${Math.round(frame.fps || 0)} FPS`;
     }
   };

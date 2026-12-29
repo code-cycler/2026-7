@@ -1,3 +1,4 @@
+import type { Translations } from '../i18n.ts';
 import type {
   AppSettings,
   ColorTheme,
@@ -59,6 +60,7 @@ export interface RenderInput {
   shakeAmount: number;
   beatPulse: number;
   bannerAlpha: number;
+  t: Translations;
 }
 
 export class SceneRenderer {
@@ -106,6 +108,7 @@ export class SceneRenderer {
       shakeAmount,
       beatPulse,
       bannerAlpha,
+      t,
     } = input;
 
     const timeSec = nowMs / 1000;
@@ -156,13 +159,14 @@ export class SceneRenderer {
       wave,
       timeSec,
       beatPulse,
+      t,
     );
 
     // 7. 手部超大号「6」/「7」弹性艺术字贴纸
     this.drawHandStickers(ctx, width, height, frame, settings, palette, font, nowMs, dt, wave.intensity);
 
     // 9. 顶部当前时间 + 距跨年倒数（纯净拍摄模式下依然保留用户需求的核心时间与 202）
-    this.drawTopClock(ctx, width, height, clock, palette, font, settings.hideUi);
+    this.drawTopClock(ctx, width, height, clock, palette, font, settings.hideUi, t);
 
     // 10. 倒计时巨字 10..1
     if (isCountdown && clock.countdownSeconds > 0) {
@@ -171,12 +175,12 @@ export class SceneRenderer {
 
     // 11. 跨年零点闪现「2026 → 2027」狂欢大字
     if (bannerAlpha > 0.02) {
-      this.drawCelebrationBanner(ctx, width, height, palette, font, bannerAlpha, timeSec);
+      this.drawCelebrationBanner(ctx, width, height, palette, font, bannerAlpha, timeSec, t);
     }
 
     // 12. 可选：极客节奏挑战与挥舞能量槽 HUD（hideUi 开启时自动隐藏）
     if (!settings.hideUi && settings.showRhythmHud) {
-      this.drawRhythmHud(ctx, width, height, wave, palette, font, isCelebration);
+      this.drawRhythmHud(ctx, width, height, wave, palette, font, isCelebration, t);
     }
 
     // 13. 能量满格 / 跨年零点闪白 & 色差边缘冲击
@@ -428,6 +432,7 @@ export class SceneRenderer {
     wave: WaveMetrics,
     timeSec: number,
     beatPulse: number,
+    t: Translations,
   ): void {
     const isPortrait = height > width;
     const baseSize = isPortrait
@@ -506,7 +511,7 @@ export class SceneRenderer {
     } else {
       ctx.fillStyle = this.hexToRgba('#ffffff', 0.72);
       ctx.shadowColor = 'transparent';
-      ctx.fillText('举手拼 6 / 7', 0, slotOffsetY);
+      ctx.fillText(t.canvasYearPrompt, 0, slotOffsetY);
     }
 
     ctx.restore();
@@ -655,6 +660,7 @@ export class SceneRenderer {
     palette: ColorTheme,
     font: FontPreset,
     hideUi: boolean,
+    t: Translations,
   ): void {
     const isPortrait = height > width;
     const topY = isPortrait ? Math.max(24, height * 0.032) : 22;
@@ -684,11 +690,11 @@ export class SceneRenderer {
     // 下行状态：日期 + 距离跨年倒数 / 模拟标签
     let subText = `${clock.dateText} · ${clock.weekdayText}`;
     if (clock.phase === 'celebration') {
-      subText = clock.isSimulated ? '模拟跨年狂欢中 · 2026 → 2027' : 'HAPPY NEW YEAR 2027!';
+      subText = clock.isSimulated ? t.canvasClockSimCelebration : t.canvasClockRealCelebration;
     } else if (clock.phase === 'countdown') {
-      subText = clock.isSimulated ? '模拟跨年倒计时' : '即将迈入 2027';
+      subText = clock.isSimulated ? t.canvasClockSimCountdown : t.canvasClockRealCountdown;
     } else if (clock.msUntil2027 > 0 && !hideUi) {
-      subText = `${clock.dateText} · 距 2027 ${formatDurationCompact(clock.msUntil2027)}`;
+      subText = `${clock.dateText} · ${t.canvasClockUntilPrefix} ${formatDurationCompact(clock.msUntil2027, t.dayUnit)}`;
     }
 
     ctx.shadowBlur = 0;
@@ -738,6 +744,7 @@ export class SceneRenderer {
     font: FontPreset,
     alpha: number,
     timeSec: number,
+    t: Translations,
   ): void {
     ctx.save();
     ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
@@ -774,7 +781,7 @@ export class SceneRenderer {
     ctx.font = '800 18px "Orbitron", "PingFang SC", system-ui, sans-serif';
     ctx.shadowBlur = 12;
     ctx.fillStyle = palette.accent;
-    ctx.fillText('上下交替挥舞双手 · 释放 67 暴风雪!', 0, size * 0.72);
+    ctx.fillText(t.canvasBannerSubtitle, 0, size * 0.72);
     ctx.restore();
   }
 
@@ -786,6 +793,7 @@ export class SceneRenderer {
     palette: ColorTheme,
     font: FontPreset,
     isCelebration: boolean,
+    t: Translations,
   ): void {
     const isPortrait = height > width;
     const barW = Math.min(280, width * (isPortrait ? 0.52 : 0.24));
@@ -806,7 +814,7 @@ export class SceneRenderer {
     ctx.textAlign = 'left';
     ctx.fillStyle = this.hexToRgba('#ffffff', 0.8);
     ctx.fillText(
-      wave.isAlternating ? 'ALT WAVE · 交替挥舞 ×2' : isCelebration ? 'WAVE · 挥舞释放 67' : 'HYPE METER',
+      wave.isAlternating ? t.canvasAltWaveBadge : isCelebration ? t.canvasWaveBadge : t.canvasHypeBadge,
       x + 14,
       y + 18,
     );
@@ -852,7 +860,7 @@ export class SceneRenderer {
     ctx.font = '600 10px "Orbitron", system-ui, sans-serif';
     ctx.textAlign = 'left';
     ctx.fillStyle = this.hexToRgba('#ffffff', 0.55);
-    ctx.fillText(`BEST ${wave.bestScore}`, x + 14, y + 75);
+    ctx.fillText(`${t.canvasBestLabel} ${wave.bestScore}`, x + 14, y + 75);
 
     ctx.restore();
   }

@@ -98,6 +98,41 @@ body,
   box-shadow: 0 0 12px var(--secondary);
 }
 
+.lang-pill {
+  position: absolute;
+  right: 18px;
+  top: calc(var(--safe-top) + 12px);
+  z-index: 65;
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(12, 13, 24, 0.78);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 6px 13px;
+  font-family: "Orbitron", "PingFang SC", system-ui, sans-serif;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  cursor: pointer;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  transition: background 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
+}
+
+.lang-pill:hover {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: var(--primary);
+}
+
+.lang-pill:active {
+  transform: scale(0.94);
+}
+
+.stage.ui-hidden .lang-pill {
+  opacity: 0;
+  pointer-events: none;
+}
+
 .fps-badge {
   position: absolute;
   right: 16px;
@@ -114,6 +149,15 @@ body,
   letter-spacing: 0.05em;
   color: var(--muted);
   transition: opacity 0.25s ease;
+}
+
+/* 顶部 FPS 在启动页隐藏，避免和右上角语言切换重叠 */
+.start-overlay:not(.hidden) ~ .lang-pill {
+  display: inline-flex;
+}
+
+.start-overlay.hidden ~ .lang-pill {
+  display: none;
 }
 
 /* 启动欢迎层 */
@@ -447,8 +491,33 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 16px 18px 12px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.drawer-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.icon-lang {
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-family: "Orbitron", "PingFang SC", system-ui, sans-serif;
+  font-size: 11px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.icon-lang:hover {
+  border-color: var(--primary);
+  color: var(--primary);
 }
 
 .drawer-title {
