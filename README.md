@@ -21,22 +21,40 @@
   - 中英文双语切换（i18n）：自动跟随浏览器语言，支持启动页 / Dock / 设置抽屉 / 快捷键 `L` 实时热切换，状态记住在本地
   - 零摄像头演示模式（鼠标拖动或按 `Space` / `6` / `7` 模拟双手挥舞）
 
-## 本地一键运行
+## 免安装一键启动（桌面 & 手机）
+
+只要目录里已有构建好的 `dist/`，**不需要 `npm install`**，直接启动即可：
+
+| 平台 | 启动方式 | 说明 |
+|---|---|---|
+| **macOS** | 双击 [`start.command`](./start.command) 或终端运行 `./start.sh` | 自动开启本地自签名 HTTPS，自动打开浏览器并打印手机访问链接 |
+| **Windows** | 双击 [`start.bat`](./start.bat) | 优先用 Python 3，无 Python 时自动回退零依赖 Node.js 启动器 |
+| **Linux** | 终端运行 `./start.sh` | 支持 `--port 8080` / `--http` / `--no-open` / `--tunnel` |
+| **Android 手机（免电脑）** | 在 Termux 里运行 `./start.sh` | 自动识别 Termux，直接以本机 `127.0.0.1` 唤起浏览器并放行摄像头 |
+| **iPhone / Android 扫码直连** | 同一 Wi-Fi 下打开控制台打印的手机 HTTPS 地址 | 若本机装有 Python `qrcode` 库，终端会直接打印扫码二维码 |
+
+> **为什么手机局域网默认启用 HTTPS？** 手机浏览器出于安全限制，通常只允许在 `HTTPS` 或本机 `127.0.0.1` 下调用前置摄像头。首次打开本地自签名 HTTPS 时，点击「高级 → 继续前往」即可；如果想**永久免警告一键打开**，部署到下面的 GitHub Pages 即可，并可点击页面里的「手机一键启动 / 安装」添加到手机主屏幕。
+
+常用可选参数（`./start.sh` 或 `python3 scripts/serve.py`）：
+- `--port 8080`：指定起始端口（端口被占会自动顺延）
+- `--http`：仅使用 HTTP（适合仅电脑或 Termux 本机调试）
+- `--no-open`：不自动弹出电脑浏览器
+- `--tunnel`：若本机装有 `cloudflared`，自动建立公网可信 HTTPS 临时链接
+
+## 开发者本地构建
 
 ```bash
 npm install
 npm run dev
 ```
 
-浏览器打开终端提示的本地地址即可。生产构建与测试：
+生产构建与测试：
 
 ```bash
 npm test
 npm run build
 npm run preview
 ```
-
-> 说明：手机浏览器调用前置摄像头必须使用 `HTTPS` 安全链接。`localhost` 可直接调试，手机使用推荐通过 GitHub Pages 部署。
 
 ## 部署到 GitHub Pages（跨端 HTTPS）
 

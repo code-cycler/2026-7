@@ -24,6 +24,18 @@ export interface Translations {
   demoStatusAuto: string;
   demoStatusManual: string;
   idleStatus: string;
+  btnMobileOpen: string;
+  mobileModalTitle: string;
+  mobileModalDesc: string;
+  mobileCopyBtn: string;
+  mobileCopiedToast: string;
+  mobileInstallBtn: string;
+  mobileInstalledToast: string;
+  mobileIosGuide: string;
+  mobileHttpsTip: string;
+  mobileTermuxTip: string;
+  mobileCloseBtn: string;
+  mobileLocalFallbackHint: string;
   dockSimCountdown: string;
   dockSimJump: string;
   dockSimReset: string;
@@ -128,9 +140,21 @@ const ZH: Translations = {
   demoAltBtn: '交替挥舞 (Space)',
   demoCamBtn: '切摄像头',
   demoEnteredToast: '已进入演示模式 · 拖动画面或按 Space 挥舞',
-  demoStatusAuto: '演示模式（自动交替挥舞 · 拖动屏幕或按 Space 互动）',
-  demoStatusManual: '演示模式（点击/拖动左右侧或按 Space 交替挥舞）',
+  demoStatusAuto: '演示模式 · 自动挥舞',
+  demoStatusManual: '演示模式 · 拖动或 Space',
   idleStatus: '点击开启摄像头或演示模式',
+  btnMobileOpen: '手机一键启动 / 安装',
+  mobileModalTitle: '手机一键启动与桌面安装',
+  mobileModalDesc: '同一 Wi-Fi 下用手机浏览器打开下方地址即可互动；也支持添加到手机主屏幕，下次一键秒开。',
+  mobileCopyBtn: '复制链接',
+  mobileCopiedToast: '已复制手机访问链接！',
+  mobileInstallBtn: '一键安装到桌面 (PWA)',
+  mobileInstalledToast: '已安装到桌面，可直接从主屏幕启动！',
+  mobileIosGuide: 'iPhone Safari：点底部分享按钮 → 选择「添加到主屏幕」，即可全屏启动。',
+  mobileHttpsTip: '局域网 HTTPS 提示：首次打开本地自签名地址时，点「高级 → 继续前往」即可调前置摄像头。',
+  mobileTermuxTip: 'Android 本机免电脑：在 Termux 里运行 ./start.sh 可直接唤起手机浏览器并启用摄像头。',
+  mobileCloseBtn: '知道了',
+  mobileLocalFallbackHint: '当前为本地地址，用 start.command / start.bat 启动后会自动显示手机局域网 HTTPS 地址。',
   dockSimCountdown: '模拟跨年',
   dockSimJump: '直达 2027',
   dockSimReset: '恢复实时',
@@ -253,9 +277,21 @@ const EN: Translations = {
   demoAltBtn: 'Alt Wave (Space)',
   demoCamBtn: 'Use Camera',
   demoEnteredToast: 'Demo mode active · Drag canvas or press Space to wave',
-  demoStatusAuto: 'Demo mode (auto waving · drag screen or press Space)',
-  demoStatusManual: 'Demo mode (click/drag left & right or press Space)',
-  idleStatus: 'Start camera or enter demo mode',
+  demoStatusAuto: 'Demo · Auto Wave',
+  demoStatusManual: 'Demo · Drag / Space',
+  idleStatus: 'Start camera or demo mode',
+  btnMobileOpen: 'Mobile / Install',
+  mobileModalTitle: 'Mobile Launch & Install',
+  mobileModalDesc: 'Open this link on your phone over the same Wi-Fi, or install it to your home screen for one-tap full-screen launch.',
+  mobileCopyBtn: 'Copy Link',
+  mobileCopiedToast: 'Mobile link copied!',
+  mobileInstallBtn: 'Install App (PWA)',
+  mobileInstalledToast: 'Installed to home screen!',
+  mobileIosGuide: 'iPhone Safari: tap Share → Add to Home Screen for full-screen one-tap launch.',
+  mobileHttpsTip: 'Local HTTPS tip: on first visit to a self-signed LAN address, tap Advanced → Proceed to enable the front camera.',
+  mobileTermuxTip: 'Android standalone: run ./start.sh inside Termux to launch directly on your phone with camera access.',
+  mobileCloseBtn: 'Got it',
+  mobileLocalFallbackHint: 'Launch via start.command / start.bat to auto-detect your LAN HTTPS mobile URL.',
   dockSimCountdown: 'Sim NYE',
   dockSimJump: 'Jump 2027',
   dockSimReset: 'Live Time',

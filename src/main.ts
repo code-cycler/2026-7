@@ -112,6 +112,7 @@ function createAppMarkup(t: Translations): string {
           <button class="btn btn-ghost" id="btn-start-demo" type="button">${t.btnStartDemo}</button>
         </div>
         <div class="privacy-note" id="privacy-note">${t.privacyNote}</div>
+        <button class="mobile-launch-link" id="btn-mobile-overlay" type="button">📱 ${t.btnMobileOpen}</button>
         <div class="start-error" id="start-error"></div>
       </section>
 
@@ -220,11 +221,37 @@ function createAppMarkup(t: Translations): string {
               <span id="lbl-opt-reset">${t.optResetScore}</span>
               <button class="chip-btn" id="btn-reset-score" type="button">${t.btnClear}</button>
             </div>
+            <div class="control-row">
+              <span id="lbl-mobile-drawer">${t.btnMobileOpen}</span>
+              <button class="chip-btn" id="btn-mobile-drawer" type="button">📱</button>
+            </div>
           </div>
 
           <div class="kbd-hint" id="kbd-hint">${t.kbdHintHtml}</div>
         </div>
       </aside>
+
+      <!-- 手机一键启动与 PWA 安装弹窗 -->
+      <div class="mobile-modal-backdrop" id="mobile-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="mobile-modal-title">
+        <div class="mobile-modal">
+          <h2 id="mobile-modal-title">${t.mobileModalTitle}</h2>
+          <p id="mobile-modal-desc">${t.mobileModalDesc}</p>
+          <div class="mobile-url-box">
+            <span class="mobile-url-text" id="mobile-url-text"></span>
+            <button class="chip-btn" id="btn-mobile-copy" type="button">${t.mobileCopyBtn}</button>
+          </div>
+          <div class="mobile-tips">
+            <div id="mobile-tip-ios">• ${t.mobileIosGuide}</div>
+            <div id="mobile-tip-https">• ${t.mobileHttpsTip}</div>
+            <div id="mobile-tip-termux">• ${t.mobileTermuxTip}</div>
+            <div id="mobile-tip-local" style="display:none">• ${t.mobileLocalFallbackHint}</div>
+          </div>
+          <div class="mobile-modal-actions">
+            <button class="btn btn-primary" id="btn-mobile-install" type="button" style="display:none">${t.mobileInstallBtn}</button>
+            <button class="btn btn-ghost" id="btn-mobile-close" type="button">${t.mobileCloseBtn}</button>
+          </div>
+        </div>
+      </div>
     </div>
   `;
 }
@@ -261,6 +288,8 @@ class SixSevenApp {
   private bannerAlpha = 0;
   private toastTimer = 0;
   private lastTapMs = 0;
+  private deferredInstallPrompt: (Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> }) | null = null;
+  private resolvedMobileUrl = '';
 
   // DOM 缓存
   private stage!: HTMLElement;
@@ -373,6 +402,17 @@ class SixSevenApp {
     setText('lbl-opt-rhythm', t.optRhythm);
     setText('lbl-opt-reset', t.optResetScore);
     setText('btn-reset-score', t.btnClear);
+    setText('btn-mobile-overlay', `📱 ${t.btnMobileOpen}`);
+    setText('lbl-mobile-drawer', t.btnMobileOpen);
+    setText('mobile-modal-title', t.mobileModalTitle);
+    setText('mobile-modal-desc', t.mobileModalDesc);
+    setText('btn-mobile-copy', t.mobileCopyBtn);
+    setText('mobile-tip-ios', `• ${t.mobileIosGuide}`);
+    setText('mobile-tip-https', `• ${t.mobileHttpsTip}`);
+    setText('mobile-tip-termux', `• ${t.mobileTermuxTip}`);
+    setText('mobile-tip-local', `• ${t.mobileLocalFallbackHint}`);
+    setText('btn-mobile-install', t.mobileInstallBtn);
+    setText('btn-mobile-close', t.mobileCloseBtn);
     setHtml('kbd-hint', t.kbdHintHtml);
 
     const simLabels: Record<string, string> = {
@@ -432,6 +472,50 @@ class SixSevenApp {
 
   private bindEvents(): void {
     window.addEventListener('resize', () => this.handleResize());
+    window.addEventListener('beforeinstallprompt', (ev) => {
+      ev.preventDefault();
+      this.deferredInstallPrompt = ev as Event & {
+        prompt: () => Promise<void>;
+        userChoice: Promise<{ outcome: string }>;
+      };
+      const installBtn = document.getElementById('btn-mobile-install');
+      if (installBtn) installBtn.style.display = 'inline-flex';
+    });
+
+    for (const id of ['btn-mobile-overlay', 'btn-mobile-drawer']) {
+      document.getElementById(id)?.addEventListener('click', () => void this.openMobileModal());
+    }
+    document.getElementById('btn-mobile-close')?.addEventListener('click', () => {
+      document.getElementById('mobile-modal-backdrop')?.classList.remove('open');
+    });
+    document.getElementById('mobile-modal-backdrop')?.addEventListener('click', (ev) => {
+      if (ev.target === ev.currentTarget) {
+        (ev.currentTarget as HTMLElement).classList.remove('open');
+      }
+    });
+    document.getElementById('btn-mobile-copy')?.addEventListener('click', () => {
+      const url = this.resolvedMobileUrl || window.location.href;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard
+          .writeText(url)
+          .then(() => this.showToast(this.t.mobileCopiedToast))
+          .catch(() => this.showToast(url));
+      } else {
+        this.showToast(url);
+      }
+    });
+    document.getElementById('btn-mobile-install')?.addEventListener('click', () => {
+      if (!this.deferredInstallPrompt) return;
+      void this.deferredInstallPrompt.prompt().then(async () => {
+        const res = await this.deferredInstallPrompt?.userChoice;
+        if (res?.outcome === 'accepted') {
+          this.showToast(this.t.mobileInstalledToast);
+        }
+        this.deferredInstallPrompt = null;
+        const installBtn = document.getElementById('btn-mobile-install');
+        if (installBtn) installBtn.style.display = 'none';
+      });
+    });
 
     for (const id of ['btn-lang-overlay', 'btn-lang-dock', 'btn-lang-drawer']) {
       document.getElementById(id)?.addEventListener('click', () => this.toggleLocale());
@@ -815,6 +899,38 @@ class SixSevenApp {
     this.shakeAmount = 1.0;
     this.bannerAlpha = 1.0;
     this.sound.playSupernova();
+  }
+
+  private async openMobileModal(): Promise<void> {
+    const backdrop = document.getElementById('mobile-modal-backdrop');
+    const urlEl = document.getElementById('mobile-url-text');
+    const localTip = document.getElementById('mobile-tip-local');
+    const installBtn = document.getElementById('btn-mobile-install');
+    if (installBtn) {
+      installBtn.style.display = this.deferredInstallPrompt ? 'inline-flex' : 'none';
+    }
+
+    let targetUrl = window.location.href;
+    let showLocalHint =
+      window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
+
+    try {
+      const res = await fetch('./api/launch-info', { cache: 'no-store' });
+      if (res.ok) {
+        const info = (await res.json()) as { mobileUrl?: string; lanIp?: string };
+        if (info.mobileUrl) {
+          targetUrl = info.mobileUrl;
+          showLocalHint = info.lanIp === '127.0.0.1';
+        }
+      }
+    } catch {
+      // 非一键启动器环境（如 GitHub Pages）直接使用当前页面 URL
+    }
+
+    this.resolvedMobileUrl = targetUrl;
+    if (urlEl) urlEl.textContent = targetUrl;
+    if (localTip) localTip.style.display = showLocalHint ? 'block' : 'none';
+    backdrop?.classList.add('open');
   }
 
   private toggleHideUi(hide: boolean): void {

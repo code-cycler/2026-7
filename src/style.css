@@ -287,6 +287,113 @@ body,
   max-width: 440px;
 }
 
+.mobile-launch-link {
+  margin-top: 14px;
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--accent);
+  border-radius: 999px;
+  padding: 7px 14px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.mobile-launch-link:hover {
+  background: rgba(0, 245, 255, 0.14);
+  border-color: var(--accent);
+}
+
+/* 手机启动 / 安装弹窗 */
+.mobile-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(5, 5, 12, 0.72);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.2s ease, visibility 0.2s ease;
+}
+
+.mobile-modal-backdrop.open {
+  opacity: 1;
+  visibility: visible;
+}
+
+.mobile-modal {
+  width: min(440px, 100%);
+  border-radius: 22px;
+  background: var(--panel-strong);
+  border: 1px solid var(--border);
+  padding: 22px;
+  box-shadow: 0 28px 70px rgba(0, 0, 0, 0.68);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.mobile-modal h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 800;
+}
+
+.mobile-modal p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: rgba(245, 247, 255, 0.84);
+}
+
+.mobile-url-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 12px;
+  padding: 8px 10px;
+}
+
+.mobile-url-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: "Orbitron", monospace;
+  font-size: 12px;
+  color: var(--primary);
+}
+
+.mobile-tips {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  padding: 11px 13px;
+}
+
+.mobile-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .start-error {
   margin-top: 12px;
   padding: 8px 14px;
