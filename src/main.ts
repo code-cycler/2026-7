@@ -196,8 +196,8 @@ function createAppMarkup(t: Translations): string {
           <div>
             <div class="section-label" id="lbl-sec-tracking">${t.secTracking}</div>
             <div class="control-row">
-              <span id="lbl-sticker-size">${t.stickerSize}</span>
-              <input type="range" id="range-scale" min="0.7" max="1.6" step="0.05" value="1.05" />
+              <span id="lbl-sticker-size">${t.stickerSize} <strong id="val-sticker-size" style="color:var(--primary)">105%</strong></span>
+              <input type="range" id="range-scale" min="0.45" max="2.4" step="0.05" value="1.05" />
             </div>
             <div class="control-row">
               <span id="lbl-hand-mapping">${t.handMapping}</span>
@@ -464,7 +464,10 @@ class SixSevenApp {
     setText('lbl-sec-fonts', t.secFonts);
     setText('lbl-sec-filters', t.secFilters);
     setText('lbl-sec-tracking', t.secTracking);
-    setText('lbl-sticker-size', t.stickerSize);
+    const lblSize = document.getElementById('lbl-sticker-size');
+    if (lblSize) {
+      lblSize.innerHTML = `${t.stickerSize} <strong id="val-sticker-size" style="color:var(--primary)">${Math.round(this.settings.stickerScale * 100)}%</strong>`;
+    }
     setText('lbl-hand-mapping', t.handMapping);
     setText('lbl-year-pos', t.yearPos);
     setText('lbl-max-people', t.maxPeople);
@@ -907,6 +910,8 @@ class SixSevenApp {
 
     document.getElementById('range-scale')?.addEventListener('input', (ev) => {
       this.settings.stickerScale = Number.parseFloat((ev.target as HTMLInputElement).value);
+      const valEl = document.getElementById('val-sticker-size');
+      if (valEl) valEl.textContent = `${Math.round(this.settings.stickerScale * 100)}%`;
       saveSettings(this.settings);
     });
 
@@ -1041,6 +1046,9 @@ class SixSevenApp {
       await this.video.play();
 
       this.mode = 'camera';
+      this.autoLowFx = false;
+      this.applyPerfBudget();
+      this.handleResize();
       this.startOverlay.classList.add('hidden');
       this.demoPad.classList.remove('visible');
       this.videoPad.classList.remove('visible');
@@ -1089,6 +1097,8 @@ class SixSevenApp {
       this.settings.mirror = false;
 
       this.mode = 'video';
+      this.applyPerfBudget();
+      this.handleResize();
       this.startOverlay.classList.add('hidden');
       this.demoPad.classList.remove('visible');
       this.videoPad.classList.add('visible');
@@ -1286,6 +1296,8 @@ class SixSevenApp {
   }
 
   private isLowFxActive(): boolean {
+    // 实录视频 / 导出成片模式：优先保证最高画质
+    if (this.mode === 'video' || this.exportingVideo) return false;
     if (this.settings.perfMode === 'eco') return true;
     if (this.settings.perfMode === 'high') return false;
     return this.autoLowFx;
@@ -1350,6 +1362,8 @@ class SixSevenApp {
     if (inpP) inpP.value = palette.primary;
     if (inpS) inpS.value = palette.secondary;
     if (rangeScale) rangeScale.value = String(this.settings.stickerScale);
+    const valScale = document.getElementById('val-sticker-size');
+    if (valScale) valScale.textContent = `${Math.round(this.settings.stickerScale * 100)}%`;
 
     const mapBtn = document.getElementById('btn-mapping');
     if (mapBtn) {
@@ -1395,15 +1409,17 @@ class SixSevenApp {
   }
 
   private handleResize(): void {
-    // 智能 DPR 上限：省电档 1.0，自动档 1.25（比 2.0 减少 61% 像素填充，优先保障流畅），画质档 2.0
-    const maxDpr =
-      this.settings.perfMode === 'eco'
+    // 策略分离：实录视频/导出优先高画质（最高 2x）；实时摄像头优先保 30+ FPS（自动上限 1.15 / 降级 1.0）
+    const isQualityMode = this.mode === 'video' || this.exportingVideo;
+    const maxDpr = isQualityMode
+      ? 2
+      : this.settings.perfMode === 'eco'
         ? 1
         : this.settings.perfMode === 'high'
           ? 2
           : this.autoLowFx
             ? 1.0
-            : 1.25;
+            : 1.15;
     const dpr = Math.min(maxDpr, window.devicePixelRatio || 1);
     const w = window.innerWidth;
     const h = window.innerHeight;
@@ -1434,12 +1450,12 @@ class SixSevenApp {
       const avgFps = (this.perfSampleCount * 1000) / elapsedPerfMs;
       this.perfSampleCount = 0;
       this.perfSampleStartMs = nowMs;
-      if (this.settings.perfMode === 'auto') {
-        if (!this.autoLowFx && avgFps < 40) {
+      if (this.settings.perfMode === 'auto' && this.mode !== 'video' && !this.exportingVideo) {
+        if (!this.autoLowFx && avgFps < 36) {
           this.autoLowFx = true;
           this.applyPerfBudget();
           this.handleResize();
-        } else if (this.autoLowFx && avgFps >= 54) {
+        } else if (this.autoLowFx && avgFps >= 52) {
           this.autoLowFx = false;
           this.applyPerfBudget();
           this.handleResize();
@@ -1476,13 +1492,15 @@ class SixSevenApp {
       this.settings.yearPlacement !== 'right' && this.settings.yearPlacement !== 'right-mid';
 
     if (this.mode === 'camera' || this.mode === 'video') {
+      const priority = this.mode === 'video' || this.exportingVideo ? 'quality' : 'fps';
       frame = this.vision.detect(this.video, nowMs, {
         maxPeople: this.settings.maxPeople,
         mirror: this.settings.mirror,
         mappingMode: this.settings.mappingMode,
         yearIsLeft,
         framingMode: this.settings.framingMode,
-        minDetectIntervalMs: lowFx ? 46 : 33,
+        minDetectIntervalMs: priority === 'quality' ? 16 : lowFx ? 46 : 30,
+        priority,
       });
     } else if (this.mode === 'demo') {
       frame = this.demo.step(nowMs, this.settings.mappingMode, clock.phase === 'celebration', yearIsLeft);

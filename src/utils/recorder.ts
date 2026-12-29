@@ -69,7 +69,9 @@ export class CanvasRecorder {
       }
     }
 
-    const options = this.mimeType ? { mimeType: this.mimeType } : undefined;
+    const options = this.mimeType
+      ? { mimeType: this.mimeType, videoBitsPerSecond: 8_000_000 }
+      : { videoBitsPerSecond: 8_000_000 };
     const rec = new MediaRecorder(stream, options);
 
     rec.ondataavailable = (ev) => {

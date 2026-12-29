@@ -46,8 +46,7 @@ const COASTING_MAX_MS = 240;
 const EDGE_COASTING_MAX_MS = 380; // 手刚甩出画框边缘时给予更长平滑保持窗口，不突然消失
 const UNLIMITED_MAX_POSES = 5;
 const UNLIMITED_MAX_HANDS = 10;
-const INFER_DIM_SINGLE = 384; // 单人/竖屏极速降采样
-const INFER_DIM_MULTI = 512;  // 横屏/多人自动抬升分辨率，确保远景小手 21 点清晰检出！
+const INFER_DIM_SINGLE = 384; // 实时摄像头单人/竖屏极速降采样
 
 interface PrevHandRecord {
   wrist: Point2D;
@@ -84,6 +83,8 @@ export interface TrackerOptions {
   framingMode?: FramingMode;
   /** 两次视觉模型推理的最小间隔（毫秒），默认 ~32ms (≈30 FPS) */
   minDetectIntervalMs?: number;
+  /** 策略模式：实时摄像头优先保 30+ FPS；实录视频优先最高识别质量 */
+  priority?: 'fps' | 'quality';
 }
 
 function mapPoint(pt: NormalizedLandmark, mirror: boolean): Point2D {
@@ -246,14 +247,18 @@ export class VisionTracker {
     }
   }
 
-  private prepareInferInput(video: HTMLVideoElement): HTMLVideoElement | HTMLCanvasElement {
+  private prepareInferInput(
+    video: HTMLVideoElement,
+    priority: 'fps' | 'quality' = 'fps',
+  ): HTMLVideoElement | HTMLCanvasElement {
     const vw = video.videoWidth;
     const vh = video.videoHeight;
     if (vw <= 0 || vh <= 0) return video;
 
-    // 横屏宽画幅或已检测到多人时自动升级到 512px 推理，单人竖屏保持 384px 极速流畅！
+    // 策略分离：实录视频（quality）使用 640px 清晰输入；实时摄像头（fps）优先保障 >=30 FPS 用 384px/448px
     const isMultiOrWide = vw > vh || this.trackedPersons.length >= 2;
-    const targetMaxDim = isMultiOrWide ? INFER_DIM_MULTI : INFER_DIM_SINGLE;
+    const targetMaxDim =
+      priority === 'quality' ? 640 : isMultiOrWide ? 448 : INFER_DIM_SINGLE;
     const maxSide = Math.max(vw, vh);
     if (maxSide <= targetMaxDim) return video;
 
@@ -358,29 +363,32 @@ export class VisionTracker {
     const instantFps = 1 / dtSec;
     this.smoothFps = this.smoothFps > 0 ? this.smoothFps * 0.85 + instantFps * 0.15 : instantFps;
 
+    const priority = opts.priority ?? 'fps';
     let poseResult = this.cachedPoseResult;
     let handResult;
     const inferStartMs = performance.now();
     try {
-      // 关键优化 1：输入降采样到 <=384px 离屏画布，消除高清视频反复上传 WASM/WebGL 的带宽瓶颈
-      const inferInput = this.prepareInferInput(video);
+      const inferInput = this.prepareInferInput(video, priority);
 
-      // 关键优化 2：交替隔帧调度 PoseLandmarker！
-      // 人体躯干变化远慢于手部挥舞；仅双手模式或多人高负载时进一步拉长 Pose 间隔，省下 40–65% 算力！
+      // 策略分离：
+      // - quality（实录视频/导出）：Pose 逐帧推理（poseStride=1），追求最高精度
+      // - fps（实时摄像头）：Pose 隔帧调度，优先死守实时 >=30 FPS
       this.inferTick += 1;
       const poseStride =
-        opts.framingMode === 'hands-only'
-          ? 6
-          : this.lastFraming === 'hands-only'
-            ? 5
-            : this.adaptiveIntervalBoostMs >= 16
-              ? 3
-              : 2;
+        priority === 'quality'
+          ? 1
+          : opts.framingMode === 'hands-only'
+            ? 6
+            : this.lastFraming === 'hands-only'
+              ? 5
+              : this.adaptiveIntervalBoostMs >= 16
+                ? 3
+                : 2;
       const shouldRunPose =
         !this.cachedPoseResult.landmarks ||
         this.cachedPoseResult.landmarks.length === 0 ||
         this.inferTick % poseStride === 0 ||
-        nowMs - this.lastPoseDetectMs >= 140;
+        nowMs - this.lastPoseDetectMs >= (priority === 'quality' ? 40 : 140);
 
       if (shouldRunPose) {
         poseResult = this.poseLandmarker.detectForVideo(inferInput, nowMs);
@@ -390,14 +398,18 @@ export class VisionTracker {
 
       handResult = this.handLandmarker.detectForVideo(inferInput, nowMs);
 
-      // 关键优化 3：根据本次真实推理耗时动态微调节流间隔，永远优先保障页面流畅不卡顿！
-      const costMs = performance.now() - inferStartMs;
-      if (costMs > 42) {
-        this.adaptiveIntervalBoostMs = Math.min(44, this.adaptiveIntervalBoostMs + 8);
-      } else if (costMs > 28) {
-        this.adaptiveIntervalBoostMs = Math.min(24, this.adaptiveIntervalBoostMs + 3);
-      } else if (costMs < 18 && this.adaptiveIntervalBoostMs > 0) {
-        this.adaptiveIntervalBoostMs = Math.max(0, this.adaptiveIntervalBoostMs - 2);
+      // 仅在实时摄像头（fps）模式下激进自适应降频以保住 30+ FPS
+      if (priority === 'fps') {
+        const costMs = performance.now() - inferStartMs;
+        if (costMs > 30) {
+          this.adaptiveIntervalBoostMs = Math.min(48, this.adaptiveIntervalBoostMs + 8);
+        } else if (costMs > 20) {
+          this.adaptiveIntervalBoostMs = Math.min(28, this.adaptiveIntervalBoostMs + 3);
+        } else if (costMs < 14 && this.adaptiveIntervalBoostMs > 0) {
+          this.adaptiveIntervalBoostMs = Math.max(0, this.adaptiveIntervalBoostMs - 2);
+        }
+      } else {
+        this.adaptiveIntervalBoostMs = 0;
       }
     } catch {
       return this.lastFrame ?? {

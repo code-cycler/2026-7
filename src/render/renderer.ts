@@ -73,25 +73,32 @@ export interface VideoRect {
 
 /**
  * 计算视频在画布内的真实绘制矩形：
- * - 优先适应视频宽度（fit-width），保证三人横屏视频在竖屏/方屏下完整显示不被裁掉两侧
- * - 当竖屏视频放进极矮宽屏时，自动回退等比 contain，避免头脚和双手被裁切
+ * - 优先适应视频宽度（fit-width），并居中缩小留出安全外框（default padScale = 0.86），
+ *   方便手部挥出视频边界时 6/7 贴纸在暗场外框上依然完整可见并持续预测！
+ * - 当竖屏视频放进极矮宽屏时，自动回退等比 contain，避免头脚和双手被裁切。
  */
 export function computeVideoRect(
   canvasW: number,
   canvasH: number,
   videoW: number,
   videoH: number,
+  padScale = 0.86,
 ): VideoRect {
   if (videoW <= 0 || videoH <= 0 || canvasW <= 0 || canvasH <= 0) {
     return { dx: 0, dy: 0, dw: canvasW, dh: canvasH };
   }
-  const fitWidthScale = canvasW / videoW;
-  let dw = canvasW;
+  const safePad = Math.max(0.65, Math.min(1.0, padScale));
+  const availW = canvasW * safePad;
+  const availH = canvasH * safePad;
+
+  // 优先适应视频可用宽度
+  const fitWidthScale = availW / videoW;
+  let dw = availW;
   let dh = videoH * fitWidthScale;
 
-  // 若按宽度缩放后高度远超画布（>115%），切换等比完整容纳，确保双手和头部都在画面内
-  if (dh > canvasH * 1.15) {
-    const containScale = Math.min(canvasW / videoW, canvasH / videoH);
+  // 若按宽度缩放后高度超过可用高度，则等比 contain 居中完整容纳
+  if (dh > availH) {
+    const containScale = Math.min(availW / videoW, availH / videoH);
     dw = videoW * containScale;
     dh = videoH * containScale;
   }
@@ -309,6 +316,13 @@ export class SceneRenderer {
       ctx.drawImage(video, dx, dy, dw, dh);
       ctx.restore();
 
+      // 给居中缩小的视频画一圈精致微光边框，清晰区分视频区与边缘手部追踪缓冲带
+      ctx.save();
+      ctx.strokeStyle = this.hexToRgba(palette.accent, 0.28);
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(dx, dy, dw, dh);
+      ctx.restore();
+
       // 叠加主题暗场色罩让 67 霓虹字炸裂跳出来
       if (settings.filterMode === 'dark-neon') {
         ctx.fillStyle = lowFx ? 'rgba(8, 6, 18, 0.5)' : palette.bgTint;
@@ -517,9 +531,11 @@ export class SceneRenderer {
     lowFx: boolean,
   ): void {
     const isPortrait = height > width;
-    const baseSize = isPortrait
-      ? Math.max(46, Math.min(82, width * 0.145))
-      : Math.max(58, Math.min(118, width * 0.088));
+    const yearScaleFactor = 0.72 + Math.max(0.45, Math.min(2.4, settings.stickerScale)) * 0.28;
+    const baseSize =
+      (isPortrait
+        ? Math.max(44, Math.min(78, width * 0.14))
+        : Math.max(54, Math.min(112, width * 0.085))) * yearScaleFactor;
 
     const padX = isPortrait ? 20 : Math.max(28, width * 0.036);
     const placement =
@@ -709,12 +725,12 @@ export class SceneRenderer {
 
       if (st.alpha <= 0.03 || st.scale <= 0.05) continue;
 
-      // 多人自动微缩贴纸 + 基于真实视频矩形尺寸计算，确保三人横屏 6 只手排成一排精致不互相遮挡！
+      // 多人自动微缩贴纸 + 基于真实视频矩形尺寸计算，并放宽上下限让字号滑块调整立竿见影！
       const peopleCount = Math.max(1, frame.persons.length);
-      const crowdScale = peopleCount >= 3 ? 0.56 : peopleCount === 2 ? 0.74 : 1.0;
+      const crowdScale = peopleCount >= 3 ? 0.58 : peopleCount === 2 ? 0.76 : 1.0;
       const refSpan = Math.min(vRect.dw, vRect.dh);
-      const baseDigitSize = refSpan * 0.24 * settings.stickerScale * crowdScale;
-      const digitSize = Math.max(46, Math.min(230, baseDigitSize));
+      const baseDigitSize = refSpan * 0.26 * settings.stickerScale * crowdScale;
+      const digitSize = Math.max(28, Math.min(360, baseDigitSize));
       const color = st.label === '6' ? palette.primary : palette.secondary;
       const oppColor = st.label === '6' ? palette.secondary : palette.primary;
 

@@ -186,18 +186,18 @@ export function predictPointWithDamping(
   // 单步预测最大位移限制在 0.09 以内，杜绝过冲飞走
   const dx = Math.max(-0.09, Math.min(0.09, svx * effectiveDt));
   const dy = Math.max(-0.09, Math.min(0.09, svy * effectiveDt));
-  // 边缘安全吸附：手甩出画外时把 6/7 牢牢钉在可视边缘内侧，不消失不裁切
+  // 配合视频居中缩小留出的暗场缓冲带：允许 6/7 略微超出视频边缘 (-0.06..1.06) 继续追踪预测！
   return {
-    x: Math.max(0.048, Math.min(0.952, sx + dx)),
-    y: Math.max(0.08, Math.min(0.92, sy + dy)),
+    x: Math.max(-0.06, Math.min(1.06, sx + dx)),
+    y: Math.max(-0.05, Math.min(1.05, sy + dy)),
   };
 }
 
-/** 贴纸边缘吸附：保证手挥出画面半只时 6/7 依然完整贴在画框边缘跟随 */
+/** 贴纸边缘吸附：配合居中缩小视频的外框缓冲带，让挥出视频的手依然在外框边缘平滑可见 */
 export function clampToVisibleEdge(pt: Point2D): Point2D {
   return {
-    x: Math.max(0.048, Math.min(0.952, finiteOr(pt.x, 0.5))),
-    y: Math.max(0.08, Math.min(0.92, finiteOr(pt.y, 0.5))),
+    x: Math.max(-0.06, Math.min(1.06, finiteOr(pt.x, 0.5))),
+    y: Math.max(-0.05, Math.min(1.05, finiteOr(pt.y, 0.5))),
   };
 }
 

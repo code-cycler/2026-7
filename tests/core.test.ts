@@ -375,14 +375,14 @@ test('isOutlierJump and predictPointWithDamping prevent flying 6/7 artifacts', (
 
   const pred = predictPointWithDamping({ x: 0.3, y: 0.5 }, 0, -2.0, 0.025, 10);
   assert.ok(pred.y < 0.5 && pred.y > 0.41, `Expected smooth upward prediction, got ${pred.y}`);
-  // 撞边保护 + 最大单步限幅
-  const clamped = predictPointWithDamping({ x: 0.3, y: 0.08 }, 0, -10.0, 0.1, 0);
-  assert.ok(clamped.y >= 0.05);
+  // 缓冲带撞边保护 + 最大单步限幅（允许略微超出视频边缘至 -0.05）
+  const clamped = predictPointWithDamping({ x: 0.3, y: 0.02 }, 0, -10.0, 0.1, 0);
+  assert.ok(clamped.y >= -0.05 && clamped.y <= 1.05);
   // NaN 免疫校验
   const safe = predictPointWithDamping({ x: Number.NaN, y: 0.5 }, Number.NaN, Number.NaN, Number.NaN, 10);
   assert.ok(Number.isFinite(safe.x) && Number.isFinite(safe.y));
-  // 边缘安全吸附校验：手挥出画面外依然保留贴纸在可视边缘
-  assert.deepEqual(clampToVisibleEdge({ x: -0.1, y: 1.2 }), { x: 0.048, y: 0.92 });
+  // 边缘安全吸附校验：配合居中缩小缓冲带，允许略微超出视频边缘 (-0.06..1.06)
+  assert.deepEqual(clampToVisibleEdge({ x: -0.1, y: 1.2 }), { x: -0.06, y: 1.05 });
 });
 
 test('WaveDetector stays immune to NaN hand velocity', () => {
@@ -391,14 +391,13 @@ test('WaveDetector stays immune to NaN hand velocity', () => {
   assert.ok(Number.isFinite(res.smoothedHz) && Number.isFinite(res.intensity));
 });
 
-test('computeVideoRect prioritizes video width for wide trio clips in portrait/square viewports', () => {
-  // 横屏 1280×720 三人视频放入 980×986 方屏：宽度 100% 铺满，绝不裁切左右 P1 / P3
+test('computeVideoRect prioritizes video width with centered padding for edge hand tracking', () => {
+  // 横屏 1280×720 三人视频放入 980×986 方屏：默认 86% 居中缩放留出边缘追踪缓冲带
   const r = computeVideoRect(980, 986, 1280, 720);
-  assert.equal(Math.round(r.dw), 980);
-  assert.equal(Math.round(r.dx), 0);
-  assert.ok(r.dh < 986 && r.dy > 0);
+  assert.equal(Math.round(r.dw), Math.round(980 * 0.86));
+  assert.ok(r.dx > 0 && r.dy > 0);
 
   // 竖屏 720×1280 视频放入极宽 1600×600 画布：回退等比 contain，确保头部与双手不被裁掉
   const rv = computeVideoRect(1600, 600, 720, 1280);
-  assert.ok(rv.dh <= 600.1 && rv.dw < 1600);
+  assert.ok(rv.dh <= 600 * 0.86 + 0.5 && rv.dw < 1600);
 });
