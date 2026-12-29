@@ -4,6 +4,8 @@ export type FilterMode = 'none' | 'dark-neon' | 'vaporwave' | 'thermal' | 'noir-
 
 export type TrackingSource = 'camera' | 'demo';
 
+export type PerfMode = 'auto' | 'high' | 'eco';
+
 export type NewYearPhase =
   | 'standby'      // 日常待机：显示 202，举手贴 6/7
   | 'countdown'    // 跨年倒数：10→1
@@ -138,4 +140,5 @@ export interface AppSettings {
   hideUi: boolean;
   simulateMode: 'auto' | 'countdown' | 'celebration';
   yearPlacement: 'left' | 'right';
+  perfMode: PerfMode;
 }

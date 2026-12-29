@@ -37,6 +37,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   hideUi: false,
   simulateMode: 'auto',
   yearPlacement: 'left',
+  perfMode: 'auto',
 };
 
 function loadSettings(): AppSettings {
@@ -218,6 +219,14 @@ function createAppMarkup(t: Translations): string {
               <button class="toggle" id="tog-rhythm" type="button"></button>
             </div>
             <div class="control-row">
+              <span id="lbl-perf-mode">${t.perfModeLabel}</span>
+              <div class="chip-grid">
+                <button class="chip-btn" data-perf="auto" type="button">${t.perfAuto}</button>
+                <button class="chip-btn" data-perf="high" type="button">${t.perfHigh}</button>
+                <button class="chip-btn" data-perf="eco" type="button">${t.perfEco}</button>
+              </div>
+            </div>
+            <div class="control-row">
               <span id="lbl-opt-reset">${t.optResetScore}</span>
               <button class="chip-btn" id="btn-reset-score" type="button">${t.btnClear}</button>
             </div>
@@ -290,6 +299,19 @@ class SixSevenApp {
   private lastTapMs = 0;
   private deferredInstallPrompt: (Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> }) | null = null;
   private resolvedMobileUrl = '';
+  // 性能监控与 DOM 节流状态
+  private autoLowFx = false;
+  private perfSampleCount = 0;
+  private perfSampleStartMs = 0;
+  private lastStatusText = '';
+  private lastFpsUpdateMs = 0;
+  private cachedPalette = resolvePalette(
+    DEFAULT_SETTINGS.themeId,
+    DEFAULT_SETTINGS.useCustomColors,
+    DEFAULT_SETTINGS.customPrimary,
+    DEFAULT_SETTINGS.customSecondary,
+  );
+  private cachedFont = getFontById(DEFAULT_SETTINGS.fontId);
 
   // DOM 缓存
   private stage!: HTMLElement;
@@ -312,7 +334,9 @@ class SixSevenApp {
 
     this.stage = document.getElementById('stage')!;
     this.canvas = document.getElementById('scene-canvas') as HTMLCanvasElement;
-    this.ctx = this.canvas.getContext('2d')!;
+    this.ctx =
+      this.canvas.getContext('2d', { desynchronized: true }) ??
+      this.canvas.getContext('2d')!;
     this.video = document.getElementById('camera-video') as HTMLVideoElement;
     this.startOverlay = document.getElementById('start-overlay')!;
     this.startError = document.getElementById('start-error')!;
@@ -327,9 +351,18 @@ class SixSevenApp {
     this.handleResize();
     this.applyLocale();
     this.syncUiFromSettings();
+    this.applyPerfBudget();
     this.registerServiceWorker();
 
+    // Web 字体加载完成后刷新 67 雪花离屏精灵缓存，保证艺术字锐利
+    if (document.fonts && document.fonts.ready) {
+      void document.fonts.ready.then(() => {
+        this.particles.clearSpriteCache();
+      });
+    }
+
     this.lastFrameMs = performance.now();
+    this.perfSampleStartMs = this.lastFrameMs;
     this.loop(this.lastFrameMs);
   }
 
@@ -401,6 +434,16 @@ class SixSevenApp {
     setText('lbl-opt-trails', t.optTrails);
     setText('lbl-opt-rhythm', t.optRhythm);
     setText('lbl-opt-reset', t.optResetScore);
+    setText('lbl-perf-mode', t.perfModeLabel);
+    const perfLabels: Record<string, string> = {
+      auto: t.perfAuto,
+      high: t.perfHigh,
+      eco: t.perfEco,
+    };
+    this.drawer.querySelectorAll<HTMLButtonElement>('[data-perf]').forEach((b) => {
+      const k = b.dataset.perf;
+      if (k && perfLabels[k]) b.textContent = perfLabels[k];
+    });
     setText('btn-reset-score', t.btnClear);
     setText('btn-mobile-overlay', `📱 ${t.btnMobileOpen}`);
     setText('lbl-mobile-drawer', t.btnMobileOpen);
@@ -639,6 +682,18 @@ class SixSevenApp {
       });
     });
 
+    this.drawer.querySelectorAll<HTMLButtonElement>('[data-perf]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.perf as AppSettings['perfMode'];
+        this.settings.perfMode = mode;
+        this.autoLowFx = mode === 'eco';
+        saveSettings(this.settings);
+        this.applyPerfBudget();
+        this.handleResize();
+        this.syncUiFromSettings();
+      });
+    });
+
     this.drawer.querySelectorAll<HTMLButtonElement>('[data-theme]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const id = btn.dataset.theme;
@@ -816,12 +871,14 @@ class SixSevenApp {
     try {
       this.stopCameraStream();
       this.statusText.textContent = this.t.requestingCamera;
+      const isMobile = window.innerWidth <= 768 || navigator.maxTouchPoints > 0;
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: false,
         video: {
           facingMode: 'user',
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
+          width: { ideal: isMobile ? 960 : 1280 },
+          height: { ideal: isMobile ? 540 : 720 },
+          frameRate: { ideal: 30, max: 60 },
         },
       });
       this.mediaStream = stream;
@@ -956,6 +1013,23 @@ class SixSevenApp {
     }, 2400);
   }
 
+  private isLowFxActive(): boolean {
+    if (this.settings.perfMode === 'eco') return true;
+    if (this.settings.perfMode === 'high') return false;
+    return this.autoLowFx;
+  }
+
+  private applyPerfBudget(): void {
+    const low = this.isLowFxActive();
+    if (this.settings.perfMode === 'high') {
+      this.particles.setBudget(160, 340);
+    } else if (low) {
+      this.particles.setBudget(72, 150);
+    } else {
+      this.particles.setBudget(130, 260);
+    }
+  }
+
   private syncUiFromSettings(): void {
     const palette = resolvePalette(
       this.settings.themeId,
@@ -963,9 +1037,15 @@ class SixSevenApp {
       this.settings.customPrimary,
       this.settings.customSecondary,
     );
+    this.cachedPalette = palette;
+    this.cachedFont = getFontById(this.settings.fontId);
     document.documentElement.style.setProperty('--primary', palette.primary);
     document.documentElement.style.setProperty('--secondary', palette.secondary);
     document.documentElement.style.setProperty('--accent', palette.accent);
+
+    this.drawer.querySelectorAll<HTMLButtonElement>('[data-perf]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.perf === this.settings.perfMode);
+    });
 
     this.drawer.querySelectorAll<HTMLButtonElement>('[data-theme]').forEach((b) => {
       b.classList.toggle('active', !this.settings.useCustomColors && b.dataset.theme === this.settings.themeId);
@@ -1026,7 +1106,16 @@ class SixSevenApp {
   }
 
   private handleResize(): void {
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    // 智能 DPR 上限：省电档 1.0，自动档 1.5（比 2.0 减少 44% 像素填充），画质档 2.0
+    const maxDpr =
+      this.settings.perfMode === 'eco'
+        ? 1
+        : this.settings.perfMode === 'high'
+          ? 2
+          : this.autoLowFx
+            ? 1.15
+            : 1.5;
+    const dpr = Math.min(maxDpr, window.devicePixelRatio || 1);
     const w = window.innerWidth;
     const h = window.innerHeight;
     this.canvas.width = Math.round(w * dpr);
@@ -1043,14 +1132,29 @@ class SixSevenApp {
 
     const width = window.innerWidth;
     const height = window.innerHeight;
+    const palette = this.cachedPalette;
+    const font = this.cachedFont;
+    const lowFx = this.isLowFxActive();
 
-    const palette = resolvePalette(
-      this.settings.themeId,
-      this.settings.useCustomColors,
-      this.settings.customPrimary,
-      this.settings.customSecondary,
-    );
-    const font = getFontById(this.settings.fontId);
+    // 自动性能调控器：每 1.5 秒评估真实平均帧率，动态启停高开销特效
+    this.perfSampleCount += 1;
+    const elapsedPerfMs = nowMs - this.perfSampleStartMs;
+    if (elapsedPerfMs >= 1500) {
+      const avgFps = (this.perfSampleCount * 1000) / elapsedPerfMs;
+      this.perfSampleCount = 0;
+      this.perfSampleStartMs = nowMs;
+      if (this.settings.perfMode === 'auto') {
+        if (!this.autoLowFx && avgFps < 34) {
+          this.autoLowFx = true;
+          this.applyPerfBudget();
+          this.handleResize();
+        } else if (this.autoLowFx && avgFps >= 52) {
+          this.autoLowFx = false;
+          this.applyPerfBudget();
+          this.handleResize();
+        }
+      }
+    }
 
     // 1. 计算实时时钟与跨年阶段（统一使用真实墙钟 Date.now()，确保倒计时期间顶部时间不跳变）
     const clock = computeClockSnapshot(Date.now(), this.sim);
@@ -1082,6 +1186,7 @@ class SixSevenApp {
         maxPeople: this.settings.maxPeople,
         mirror: this.settings.mirror,
         mappingMode: this.settings.mappingMode,
+        minDetectIntervalMs: lowFx ? 48 : 32,
       });
     } else if (this.mode === 'demo') {
       frame = this.demo.step(nowMs, this.settings.mappingMode, clock.phase === 'celebration');
@@ -1180,12 +1285,20 @@ class SixSevenApp {
       beatPulse: this.beatPulse,
       bannerAlpha: this.bannerAlpha,
       t: this.t,
+      lowFx,
     });
 
-    // 更新状态栏
+    // DOM 节流更新：状态文字仅在变化时写 DOM，FPS 每 250ms 刷新一次，消除每帧重排
     if (this.mode !== 'idle') {
-      this.statusText.textContent = this.localizeStatus(frame);
-      this.fpsBadge.textContent = `${Math.round(frame.fps || 0)} FPS`;
+      const nextStatus = this.localizeStatus(frame);
+      if (nextStatus !== this.lastStatusText) {
+        this.lastStatusText = nextStatus;
+        this.statusText.textContent = nextStatus;
+      }
+      if (nowMs - this.lastFpsUpdateMs >= 250) {
+        this.lastFpsUpdateMs = nowMs;
+        this.fpsBadge.textContent = `${Math.round(frame.fps || 0)} FPS`;
+      }
     }
   };
 

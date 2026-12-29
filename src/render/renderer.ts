@@ -61,12 +61,14 @@ export interface RenderInput {
   beatPulse: number;
   bannerAlpha: number;
   t: Translations;
+  lowFx?: boolean;
 }
 
 export class SceneRenderer {
   private stickers = new Map<string, SmoothedSticker>();
   private grainCanvas: HTMLCanvasElement | null = null;
   private yearFlipProgress = 0;
+  private rgbaCache = new Map<string, string>();
 
   private ensureGrainCanvas(): HTMLCanvasElement {
     if (this.grainCanvas) return this.grainCanvas;
@@ -109,6 +111,7 @@ export class SceneRenderer {
       beatPulse,
       bannerAlpha,
       t,
+      lowFx = false,
     } = input;
 
     const timeSec = nowMs / 1000;
@@ -129,12 +132,12 @@ export class SceneRenderer {
     }
 
     // 1. 视频底图 / 演示氛围背景 + 暗场滤镜
-    this.drawBackdrop(ctx, width, height, video, frame.source === 'demo', settings, palette, timeSec, wave.intensity);
+    this.drawBackdrop(ctx, width, height, video, frame.source === 'demo', settings, palette, timeSec, wave.intensity, lowFx);
 
     // 2. 暗角与狂欢霓虹光边
-    this.drawVignetteAndEdges(ctx, width, height, palette, wave.intensity, isCelebration, beatPulse);
+    this.drawVignetteAndEdges(ctx, width, height, palette, wave.intensity, isCelebration, beatPulse, lowFx);
 
-    // 3. 荧光骨架与手掌连线
+    // 3. 荧光骨架与手掌连线（批量绘制，零 shadowBlur）
     if (settings.showSkeleton) {
       this.drawSkeletons(ctx, width, height, frame.persons, frame.hands, palette, wave.intensity);
     }
@@ -145,7 +148,7 @@ export class SceneRenderer {
     // 5. 震波光环、烟花火花与 67 雪花粒子（置于贴纸后方，保证 202 与双手 6/7 始终清晰突出）
     particles.renderShockwaves(ctx);
     particles.renderSparks(ctx);
-    particles.renderSnow(ctx, font, palette);
+    particles.renderSnow(ctx, font, !lowFx);
 
     // 6. 艺术字「202」（在画面侧边；跨年时联动 6→7 翻牌成 2026→2027）
     this.drawYearAnchor(
@@ -160,27 +163,28 @@ export class SceneRenderer {
       timeSec,
       beatPulse,
       t,
+      lowFx,
     );
 
     // 7. 手部超大号「6」/「7」弹性艺术字贴纸
-    this.drawHandStickers(ctx, width, height, frame, settings, palette, font, nowMs, dt, wave.intensity);
+    this.drawHandStickers(ctx, width, height, frame, settings, palette, font, nowMs, dt, wave.intensity, lowFx);
 
     // 9. 顶部当前时间 + 距跨年倒数（纯净拍摄模式下依然保留用户需求的核心时间与 202）
-    this.drawTopClock(ctx, width, height, clock, palette, font, settings.hideUi, t);
+    this.drawTopClock(ctx, width, height, clock, palette, font, settings.hideUi, t, lowFx);
 
     // 10. 倒计时巨字 10..1
     if (isCountdown && clock.countdownSeconds > 0) {
-      this.drawCountdownOverlay(ctx, width, height, clock.countdownSeconds, palette, font, nowMs);
+      this.drawCountdownOverlay(ctx, width, height, clock.countdownSeconds, palette, font, nowMs, lowFx);
     }
 
     // 11. 跨年零点闪现「2026 → 2027」狂欢大字
     if (bannerAlpha > 0.02) {
-      this.drawCelebrationBanner(ctx, width, height, palette, font, bannerAlpha, timeSec, t);
+      this.drawCelebrationBanner(ctx, width, height, palette, font, bannerAlpha, timeSec, t, lowFx);
     }
 
     // 12. 可选：极客节奏挑战与挥舞能量槽 HUD（hideUi 开启时自动隐藏）
     if (!settings.hideUi && settings.showRhythmHud) {
-      this.drawRhythmHud(ctx, width, height, wave, palette, font, isCelebration, t);
+      this.drawRhythmHud(ctx, width, height, wave, palette, font, isCelebration, t, lowFx);
     }
 
     // 13. 能量满格 / 跨年零点闪白 & 色差边缘冲击
@@ -205,6 +209,7 @@ export class SceneRenderer {
     palette: ColorTheme,
     timeSec: number,
     intensity: number,
+    lowFx: boolean,
   ): void {
     // 先铺底色
     ctx.fillStyle = '#07070d';
@@ -223,24 +228,26 @@ export class SceneRenderer {
       const dy = (height - dh) / 2;
 
       ctx.save();
-      // 按滤镜模式设置实时 Canvas 滤镜
-      switch (settings.filterMode) {
-        case 'dark-neon':
-          ctx.filter = 'contrast(1.18) saturate(0.88) brightness(0.62)';
-          break;
-        case 'vaporwave':
-          ctx.filter = 'contrast(1.12) saturate(1.45) brightness(0.76) hue-rotate(-14deg)';
-          break;
-        case 'thermal':
-          ctx.filter = 'contrast(1.55) saturate(2.4) hue-rotate(175deg) brightness(0.82)';
-          break;
-        case 'noir-grain':
-          ctx.filter = 'grayscale(1) contrast(1.42) brightness(0.72)';
-          break;
-        case 'none':
-        default:
-          ctx.filter = 'none';
-          break;
+      // lowFx 下跳过全屏像素级 ctx.filter，改用下面轻量遮罩，大幅降低手机 GPU/CPU 开销
+      if (!lowFx) {
+        switch (settings.filterMode) {
+          case 'dark-neon':
+            ctx.filter = 'contrast(1.18) saturate(0.88) brightness(0.62)';
+            break;
+          case 'vaporwave':
+            ctx.filter = 'contrast(1.12) saturate(1.45) brightness(0.76) hue-rotate(-14deg)';
+            break;
+          case 'thermal':
+            ctx.filter = 'contrast(1.55) saturate(2.4) hue-rotate(175deg) brightness(0.82)';
+            break;
+          case 'noir-grain':
+            ctx.filter = 'grayscale(1) contrast(1.42) brightness(0.72)';
+            break;
+          case 'none':
+          default:
+            ctx.filter = 'none';
+            break;
+        }
       }
 
       if (settings.mirror) {
@@ -252,22 +259,33 @@ export class SceneRenderer {
 
       // 叠加主题暗场色罩让 67 霓虹字炸裂跳出来
       if (settings.filterMode === 'dark-neon') {
-        ctx.fillStyle = palette.bgTint;
+        ctx.fillStyle = lowFx ? 'rgba(8, 6, 18, 0.56)' : palette.bgTint;
         ctx.fillRect(0, 0, width, height);
       } else if (settings.filterMode === 'vaporwave') {
         const grad = ctx.createLinearGradient(0, 0, width, height);
-        grad.addColorStop(0, 'rgba(255, 46, 151, 0.24)');
-        grad.addColorStop(1, 'rgba(0, 229, 255, 0.26)');
+        grad.addColorStop(0, lowFx ? 'rgba(255, 46, 151, 0.32)' : 'rgba(255, 46, 151, 0.24)');
+        grad.addColorStop(1, lowFx ? 'rgba(0, 229, 255, 0.32)' : 'rgba(0, 229, 255, 0.26)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, width, height);
+      } else if (settings.filterMode === 'thermal' && lowFx) {
+        const grad = ctx.createLinearGradient(0, 0, width, height);
+        grad.addColorStop(0, 'rgba(255, 0, 110, 0.28)');
+        grad.addColorStop(1, 'rgba(0, 245, 255, 0.32)');
         ctx.fillStyle = grad;
         ctx.fillRect(0, 0, width, height);
       } else if (settings.filterMode === 'noir-grain') {
-        const pat = ctx.createPattern(this.ensureGrainCanvas(), 'repeat');
-        if (pat) {
-          ctx.save();
-          ctx.globalAlpha = 0.72;
-          ctx.fillStyle = pat;
+        if (lowFx) {
+          ctx.fillStyle = 'rgba(10, 10, 14, 0.42)';
           ctx.fillRect(0, 0, width, height);
-          ctx.restore();
+        } else {
+          const pat = ctx.createPattern(this.ensureGrainCanvas(), 'repeat');
+          if (pat) {
+            ctx.save();
+            ctx.globalAlpha = 0.72;
+            ctx.fillStyle = pat;
+            ctx.fillRect(0, 0, width, height);
+            ctx.restore();
+          }
         }
       }
     } else {
@@ -330,6 +348,7 @@ export class SceneRenderer {
     intensity: number,
     isCelebration: boolean,
     beatPulse: number,
+    lowFx: boolean,
   ): void {
     const vig = ctx.createRadialGradient(
       width / 2,
@@ -350,8 +369,10 @@ export class SceneRenderer {
       ctx.strokeStyle = palette.primary;
       ctx.globalAlpha = Math.min(0.65, glowStrength * 0.55);
       ctx.lineWidth = 10 + intensity * 14;
-      ctx.shadowColor = palette.secondary;
-      ctx.shadowBlur = 32;
+      if (!lowFx) {
+        ctx.shadowColor = palette.secondary;
+        ctx.shadowBlur = 24;
+      }
       ctx.strokeRect(0, 0, width, height);
       ctx.restore();
     }
@@ -366,56 +387,64 @@ export class SceneRenderer {
     palette: ColorTheme,
     intensity: number,
   ): void {
+    if (persons.length === 0 && hands.length === 0) return;
     ctx.save();
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
-    for (const p of persons) {
-      const lm = p.landmarks;
-      ctx.lineWidth = 3 + intensity * 2;
-      ctx.strokeStyle = this.hexToRgba(palette.accent, 0.5 + intensity * 0.35);
-      ctx.shadowColor = palette.accent;
-      ctx.shadowBlur = 12 + intensity * 10;
-
-      for (const [a, b] of POSE_CONNECTIONS) {
-        const pa = lm[a];
-        const pb = lm[b];
-        if (!pa || !pb) continue;
-        if (pa.x < 0.01 || pa.x > 0.99 || pb.x < 0.01 || pb.x > 0.99) continue;
-        ctx.beginPath();
-        ctx.moveTo(pa.x * width, pa.y * height);
-        ctx.lineTo(pb.x * width, pb.y * height);
-        ctx.stroke();
+    // 合并所有人体骨架为 1 条 Path，双层描边模拟发光，零 shadowBlur
+    if (persons.length > 0) {
+      ctx.beginPath();
+      for (const p of persons) {
+        const lm = p.landmarks;
+        for (const [a, b] of POSE_CONNECTIONS) {
+          const pa = lm[a];
+          const pb = lm[b];
+          if (!pa || !pb) continue;
+          if (pa.x < 0.01 || pa.x > 0.99 || pb.x < 0.01 || pb.x > 0.99) continue;
+          ctx.moveTo(pa.x * width, pa.y * height);
+          ctx.lineTo(pb.x * width, pb.y * height);
+        }
       }
+      ctx.strokeStyle = this.hexToRgba(palette.accent, 0.22 + intensity * 0.16);
+      ctx.lineWidth = 9 + intensity * 3;
+      ctx.stroke();
+
+      ctx.strokeStyle = this.hexToRgba(palette.accent, 0.68 + intensity * 0.28);
+      ctx.lineWidth = 2.8 + intensity * 1.4;
+      ctx.stroke();
 
       // 关节点微光圆点
-      for (const idx of [11, 12, 13, 14, 15, 16]) {
-        const pt = lm[idx];
-        if (!pt) continue;
-        ctx.fillStyle = idx === 15 ? palette.primary : idx === 16 ? palette.secondary : '#ffffff';
-        ctx.beginPath();
-        ctx.arc(pt.x * width, pt.y * height, idx >= 15 ? 6 : 4, 0, Math.PI * 2);
-        ctx.fill();
+      for (const p of persons) {
+        const lm = p.landmarks;
+        for (const idx of [11, 12, 13, 14, 15, 16]) {
+          const pt = lm[idx];
+          if (!pt) continue;
+          ctx.fillStyle = idx === 15 ? palette.primary : idx === 16 ? palette.secondary : '#ffffff';
+          ctx.beginPath();
+          ctx.arc(pt.x * width, pt.y * height, idx >= 15 ? 6 : 4, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
     }
 
-    // 精密 21 点手部荧光线框
+    // 精密 21 点手部荧光线框：每只手合并为 1 条 Path，零 shadowBlur
     for (const h of hands) {
       if (!h.landmarks || h.landmarks.length < 21) continue;
       const color = h.label === '6' ? palette.primary : palette.secondary;
-      ctx.lineWidth = 2.2;
-      ctx.strokeStyle = this.hexToRgba(color, 0.78);
-      ctx.shadowColor = color;
-      ctx.shadowBlur = 10;
-
+      ctx.beginPath();
       for (const [a, b] of HAND_CONNECTIONS) {
         const pa = h.landmarks[a];
         const pb = h.landmarks[b];
-        ctx.beginPath();
         ctx.moveTo(pa.x * width, pa.y * height);
         ctx.lineTo(pb.x * width, pb.y * height);
-        ctx.stroke();
       }
+      ctx.strokeStyle = this.hexToRgba(color, 0.25);
+      ctx.lineWidth = 6;
+      ctx.stroke();
+      ctx.strokeStyle = this.hexToRgba(color, 0.85);
+      ctx.lineWidth = 2;
+      ctx.stroke();
     }
 
     ctx.restore();
@@ -433,6 +462,7 @@ export class SceneRenderer {
     timeSec: number,
     beatPulse: number,
     t: Translations,
+    lowFx: boolean,
   ): void {
     const isPortrait = height > width;
     const baseSize = isPortrait
@@ -458,8 +488,10 @@ export class SceneRenderer {
 
     // 主体「202」
     const text202 = '202';
-    ctx.shadowColor = palette.accent;
-    ctx.shadowBlur = 24 + wave.intensity * 18;
+    if (!lowFx) {
+      ctx.shadowColor = palette.accent;
+      ctx.shadowBlur = 18 + wave.intensity * 12;
+    }
     ctx.lineWidth = Math.max(4, baseSize * font.strokeWidthRatio);
     ctx.strokeStyle = 'rgba(6, 6, 12, 0.85)';
     ctx.strokeText(text202, 0, 0);
@@ -497,8 +529,10 @@ export class SceneRenderer {
       const digitColor = activeDigit === '6' ? palette.primary : palette.secondary;
       const dx = settings.yearPlacement === 'left' ? w202 + baseSize * 0.08 : -w202 - baseSize * 0.08;
       ctx.font = `${font.weight} ${Math.round(baseSize * 1.04)}px ${font.family}`;
-      ctx.shadowColor = digitColor;
-      ctx.shadowBlur = 28;
+      if (!lowFx) {
+        ctx.shadowColor = digitColor;
+        ctx.shadowBlur = 20;
+      }
       ctx.lineWidth = Math.max(4, baseSize * font.strokeWidthRatio);
       ctx.strokeStyle = 'rgba(6, 6, 12, 0.85)';
       ctx.strokeText(activeDigit, dx, -Math.sin(timeSec * 6) * (3 + wave.intensity * 6));
@@ -528,6 +562,7 @@ export class SceneRenderer {
     nowMs: number,
     dt: number,
     intensity: number,
+    lowFx: boolean,
   ): void {
     const activeIds = new Set<string>();
     const smoothRate = 1 - Math.exp(-18 * dt);
@@ -599,8 +634,10 @@ export class SceneRenderer {
       ctx.textBaseline = 'middle';
 
       // 外围柔光晕
-      ctx.shadowColor = color;
-      ctx.shadowBlur = 36 + intensity * 24;
+      if (!lowFx) {
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 24 + intensity * 14;
+      }
 
       // 故障重影（特定字体或高速挥舞）
       if (font.useGlitch || intensity > 0.55) {
@@ -661,6 +698,7 @@ export class SceneRenderer {
     font: FontPreset,
     hideUi: boolean,
     t: Translations,
+    lowFx: boolean,
   ): void {
     const isPortrait = height > width;
     const topY = isPortrait ? Math.max(24, height * 0.032) : 22;
@@ -682,8 +720,10 @@ export class SceneRenderer {
 
     // 实时时间 HH:MM:SS
     ctx.font = `900 ${Math.round(timeSize)}px "Orbitron", ${font.family}`;
-    ctx.shadowColor = palette.accent;
-    ctx.shadowBlur = 16;
+    if (!lowFx) {
+      ctx.shadowColor = palette.accent;
+      ctx.shadowBlur = 12;
+    }
     ctx.fillStyle = '#ffffff';
     ctx.fillText(clock.timeText, width / 2, topY + 10);
 
@@ -712,6 +752,7 @@ export class SceneRenderer {
     palette: ColorTheme,
     font: FontPreset,
     nowMs: number,
+    lowFx: boolean,
   ): void {
     const frac = (nowMs % 1000) / 1000;
     const scale = 1.35 - Math.min(1, frac * 2.2) * 0.35;
@@ -725,8 +766,10 @@ export class SceneRenderer {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
-    ctx.shadowColor = color;
-    ctx.shadowBlur = 50;
+    if (!lowFx) {
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 36;
+    }
     ctx.lineWidth = 14;
     ctx.strokeStyle = '#07070c';
     ctx.strokeText(String(seconds), 0, 0);
@@ -745,6 +788,7 @@ export class SceneRenderer {
     alpha: number,
     timeSec: number,
     t: Translations,
+    lowFx: boolean,
   ): void {
     ctx.save();
     ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
@@ -765,8 +809,10 @@ export class SceneRenderer {
     const size = fittedSize;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.shadowColor = palette.primary;
-    ctx.shadowBlur = 36;
+    if (!lowFx) {
+      ctx.shadowColor = palette.primary;
+      ctx.shadowBlur = 24;
+    }
     ctx.lineWidth = 10;
     ctx.strokeStyle = 'rgba(0,0,0,0.85)';
     ctx.strokeText(txt, 0, 0);
@@ -794,6 +840,7 @@ export class SceneRenderer {
     font: FontPreset,
     isCelebration: boolean,
     t: Translations,
+    lowFx: boolean,
   ): void {
     const isPortrait = height > width;
     const barW = Math.min(280, width * (isPortrait ? 0.52 : 0.24));
@@ -839,8 +886,10 @@ export class SceneRenderer {
       grad.addColorStop(0.55, palette.primary);
       grad.addColorStop(1, palette.secondary);
       ctx.fillStyle = grad;
-      ctx.shadowColor = palette.primary;
-      ctx.shadowBlur = 12;
+      if (!lowFx) {
+        ctx.shadowColor = palette.primary;
+        ctx.shadowBlur = 10;
+      }
       this.roundRect(ctx, trackX, trackY, fillW, trackH, 5);
       ctx.fill();
       ctx.shadowBlur = 0;
@@ -884,19 +933,26 @@ export class SceneRenderer {
   }
 
   private hexToRgba(hex: string, alpha: number): string {
+    const aKey = Math.round(alpha * 100);
+    const key = `${hex}|${aKey}`;
+    const cached = this.rgbaCache.get(key);
+    if (cached) return cached;
+
+    let result = `rgba(255, 255, 255, ${alpha})`;
     const clean = hex.replace('#', '');
     if (clean.length === 3) {
       const r = Number.parseInt(clean[0] + clean[0], 16);
       const g = Number.parseInt(clean[1] + clean[1], 16);
       const b = Number.parseInt(clean[2] + clean[2], 16);
-      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-    }
-    if (clean.length === 6) {
+      result = `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    } else if (clean.length === 6) {
       const r = Number.parseInt(clean.slice(0, 2), 16);
       const g = Number.parseInt(clean.slice(2, 4), 16);
       const b = Number.parseInt(clean.slice(4, 6), 16);
-      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+      result = `rgba(${r}, ${g}, ${b}, ${alpha})`;
     }
-    return `rgba(255, 255, 255, ${alpha})`;
+    if (this.rgbaCache.size > 128) this.rgbaCache.clear();
+    this.rgbaCache.set(key, result);
+    return result;
   }
 }

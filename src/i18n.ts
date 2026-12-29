@@ -36,6 +36,10 @@ export interface Translations {
   mobileTermuxTip: string;
   mobileCloseBtn: string;
   mobileLocalFallbackHint: string;
+  perfModeLabel: string;
+  perfAuto: string;
+  perfHigh: string;
+  perfEco: string;
   dockSimCountdown: string;
   dockSimJump: string;
   dockSimReset: string;
@@ -155,6 +159,10 @@ const ZH: Translations = {
   mobileTermuxTip: 'Android 本机免电脑：在 Termux 里运行 ./start.sh 可直接唤起手机浏览器并启用摄像头。',
   mobileCloseBtn: '知道了',
   mobileLocalFallbackHint: '当前为本地地址，用 start.command / start.bat 启动后会自动显示手机局域网 HTTPS 地址。',
+  perfModeLabel: '性能档位',
+  perfAuto: '自动',
+  perfHigh: '画质',
+  perfEco: '流畅',
   dockSimCountdown: '模拟跨年',
   dockSimJump: '直达 2027',
   dockSimReset: '恢复实时',
@@ -292,6 +300,10 @@ const EN: Translations = {
   mobileTermuxTip: 'Android standalone: run ./start.sh inside Termux to launch directly on your phone with camera access.',
   mobileCloseBtn: 'Got it',
   mobileLocalFallbackHint: 'Launch via start.command / start.bat to auto-detect your LAN HTTPS mobile URL.',
+  perfModeLabel: 'Performance',
+  perfAuto: 'Auto',
+  perfHigh: 'Quality',
+  perfEco: 'Smooth',
   dockSimCountdown: 'Sim NYE',
   dockSimJump: 'Jump 2027',
   dockSimReset: 'Live Time',

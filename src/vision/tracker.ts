@@ -26,6 +26,8 @@ export interface TrackerOptions {
   maxPeople: number;
   mirror: boolean;
   mappingMode: MappingMode;
+  /** 两次视觉模型推理的最小间隔（毫秒），默认 ~32ms (≈30 FPS) */
+  minDetectIntervalMs?: number;
 }
 
 function mapPoint(pt: NormalizedLandmark, mirror: boolean): Point2D {
@@ -192,8 +194,13 @@ export class VisionTracker {
       };
     }
 
-    // 同一帧视频不重复推理，减少手机发烫
-    if (video.currentTime === this.lastVideoTime && this.lastFrame) {
+    // 同一帧视频或未到达最小推理间隔时不重复推理，显著降低手机发烫与掉帧
+    // 渲染层仍然保持 60 FPS，通过贴纸弹簧插值丝滑过渡
+    const minInterval = opts.minDetectIntervalMs ?? 32;
+    if (
+      this.lastFrame &&
+      (video.currentTime === this.lastVideoTime || nowMs - this.lastDetectMs < minInterval)
+    ) {
       return this.lastFrame;
     }
     this.lastVideoTime = video.currentTime;
@@ -206,8 +213,21 @@ export class VisionTracker {
     const instantFps = 1 / dtSec;
     this.smoothFps = this.smoothFps > 0 ? this.smoothFps * 0.85 + instantFps * 0.15 : instantFps;
 
-    const poseResult = this.poseLandmarker.detectForVideo(video, nowMs);
-    const handResult = this.handLandmarker.detectForVideo(video, nowMs);
+    let poseResult;
+    let handResult;
+    try {
+      poseResult = this.poseLandmarker.detectForVideo(video, nowMs);
+      handResult = this.handLandmarker.detectForVideo(video, nowMs);
+    } catch {
+      return this.lastFrame ?? {
+        source: 'camera',
+        persons: [],
+        hands: [],
+        timestamp: nowMs,
+        fps: this.smoothFps,
+        status: this.statusText,
+      };
+    }
 
     // 1) 解析人体姿态（PoseLandmarker 索引天然区分人体真实 Left / Right）
     const persons: PersonPose[] = (poseResult.landmarks ?? []).map((lmList, idx) => {
